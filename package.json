@@ -1,0 +1,14 @@
+{
+  "name": "amp-guard-development",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.3.13",
+  "scripts": {
+    "test": "bun test ./tests",
+    "typecheck": "bun scripts/typecheck.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.13",
+    "typescript": "5.9.3"
+  }
+}
