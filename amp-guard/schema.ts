@@ -16,7 +16,8 @@ export const inputSchema = {
   type: 'object' as const,
   // Native discovery reads root properties; oneOf retains operation-specific validation.
   properties: {
-    operation: choice('bind', 'status', 'assign', 'handoff', 'grounding', 'source', 'progress', 'review', 'hold', 'resolve_hold', 'reconcile'),
+    operation: choice('bind', 'status', 'check', 'assign', 'handoff', 'grounding', 'source', 'progress', 'review', 'hold', 'resolve_hold', 'reconcile'),
+    boundary: choice('implementing', 'readiness'),
     spec: s, artifactRevision: revision, contract, approach: short, source: short, series: short,
     thread: short, role: choice('implementation', 'architecture', 'security'),
     from: short, to: short, evidence: { anyOf: [s, strings] },
@@ -30,6 +31,7 @@ export const inputSchema = {
   oneOf: [
     operation('bind', { spec: s, artifactRevision: revision, contract, approach: short, source: short, series: short }),
     operation('status'),
+    operation('check', { boundary: choice('implementing', 'readiness') }),
     operation('assign', { thread: short, role: choice('implementation', 'architecture', 'security') }),
     operation('handoff', { from: short, to: short, evidence: s }),
     operation('grounding', { artifactRevision: revision, contract, evidence: s }),

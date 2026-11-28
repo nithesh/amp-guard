@@ -61,7 +61,7 @@ export default async function ampGuard(amp: PluginAPI) {
   for (const name of ['starting-efforts', 'coordinating-efforts', 'implementing-efforts']) await amp.registerSkill({ path: `skills/${name}` })
   amp.registerTool({
     name: 'guard_checkpoint',
-    description: 'Records or reads effort associations, reported grounding/source identity, progress, action-scoped holds and independent review dispositions. Use status first; only the bound coordinator assigns roles/grounding, reviewers record their own dispositions. Reconcile only confirms uncertain delivery, never resends. Evidence must be non-secret references, not transcript dumps; readiness grants no authority.',
+    description: 'Records or reads effort associations, grounding/source, progress, holds and independent reviews. Use status first. Implementation/coordinator use check with boundary implementing before substantial code or readiness before PR/live-test readiness; missing gates reject independently of inference, without changing reports. Only coordinator assigns roles/grounding; reviewers record their own dispositions. Reconcile confirms uncertain delivery, never resends. Evidence must be non-secret references; readiness grants no authority.',
     inputSchema,
     async execute(input, ctx) {
       if (ctx.signal.aborted) throw new Error('Cancelled before checkpoint')
@@ -74,7 +74,7 @@ export default async function ampGuard(amp: PluginAPI) {
         await reconcile(ctx.thread.id)
       } else {
         const result = checkpoint(store(), ctx.thread.id, input)
-        if (input.operation === 'handoff') return JSON.stringify(result)
+        if (input.operation === 'handoff' || input.operation === 'check') return JSON.stringify(result)
       }
       return JSON.stringify(operationalStatus(ctx.thread.id))
     },
@@ -93,7 +93,7 @@ export default async function ampGuard(amp: PluginAPI) {
       b.s.db.query('INSERT INTO turns VALUES (?,?,?,?,?) ON CONFLICT(thread) DO UPDATE SET message=excluded.message,token=excluded.token,status=excluded.status,feedback=excluded.feedback').run(event.thread.id, JSON.stringify(event.id), randomUUID(), 'running', Number(feedback))
       b.s.db.query('DELETE FROM observations WHERE thread=?').run(event.thread.id)
     })
-    const needed = missing(b.effort).filter(checkpoint => b.effort.phase !== 'planning' || checkpoint !== 'architecture-design')
+    const needed = missing(b.effort)
     return { message: { content: `Amp Guard grounding (reported): role=${b.role}; spec=${b.effort.spec}; artifactRevision=${b.effort.artifactRevision}; identity=${JSON.stringify(b.effort.identity)}. Load amp-guard:${b.role === 'coordinator' ? 'coordinating-efforts' : 'implementing-efforts'}. Missing checkpoints=${JSON.stringify(needed)}. Existing authority and cancellation govern; readiness is not permission. Use guard_checkpoint status for holds/budget/evidence; keep disputed actions paused and continue unrelated authorized work.`, display: false } }
   })
   amp.on('tool.result', (event: ToolResultEvent) => {
@@ -109,16 +109,17 @@ export default async function ampGuard(amp: PluginAPI) {
   })
   amp.on('changes.prompt', (event) => {
     const b = bound(event.thread.id)
-    if (b) return { append: `Amp Guard: inspect guard_checkpoint status for current exact-source/series reviews and acceptance before ${event.workflow}. Missing=${JSON.stringify(missing({ ...b.effort, phase: 'readiness' }))}. Check existing explicit authorization separately. A ready report does not authorize publishing or live changes.` }
+    if (b) return { append: `Amp Guard: implementation/coordinator must call guard_checkpoint operation=check boundary=readiness before ${event.workflow}; a rejected check holds that boundary, not unrelated authorized work. Missing=${JSON.stringify(missing({ ...b.effort, phase: 'readiness' }))}. Check existing explicit authorization separately. A successful point-in-time check does not authorize publishing or live changes.` }
   })
 
   amp.on('agent.end', async (event: AgentEndEvent): Promise<AgentEndResult> => {
     const b = bound(event.thread.id)
     if (!b) return
     const { s, effort: e, role } = b
-    let category = missing(e).some(checkpoint => e.phase !== 'planning' || checkpoint !== 'architecture-design') ? 'missing_checkpoint' : ''
+    // Global missing state remains visible; explicit boundary checks reject synchronously.
+    // An honest wait or a completed reviewer assignment is not an effort-completion attempt.
     const disputed = e.holds.filter(h => !h.resolution || !sameIdentity(h.resolution.identity, e.identity) || h.resolution.result === 'unresolved')
-    if (!category && disputed.length) category = 'hold_adjudication'
+    let category = disputed.length ? 'hold_adjudication' : ''
     const claim = s.transaction(() => {
       const turn = s.db.query('SELECT * FROM turns WHERE thread=?').get(event.thread.id) as Turn | null
       if (!turn || turn.message !== JSON.stringify(event.id) || turn.status !== 'running') return null

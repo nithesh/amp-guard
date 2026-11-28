@@ -65,12 +65,15 @@ test('native tool registration exposes the full checkpoint input contract', asyn
   const h = await host()
   const schema = h.tools[0].inputSchema as any
   expect(schema.required).toEqual(['operation'])
-  expect(schema.properties.operation.enum).toEqual(['bind', 'status', 'assign', 'handoff', 'grounding', 'source', 'progress', 'review', 'hold', 'resolve_hold', 'reconcile'])
+  expect(schema.properties.operation.enum).toEqual(['bind', 'status', 'check', 'assign', 'handoff', 'grounding', 'source', 'progress', 'review', 'hold', 'resolve_hold', 'reconcile'])
   const fields = [...new Set<string>(schema.oneOf.flatMap((branch: any) => Object.keys(branch.properties)))].sort()
   expect(Object.keys(schema.properties).sort()).toEqual(fields)
   expect(schema.properties.evidence.anyOf.map((option: any) => option.type)).toEqual(['string', 'array'])
+  expect(schema.properties.boundary.enum).toEqual(['implementing', 'readiness'])
   await h.init()
   await expect(h.call(I, { operation: 'status', source: 'cross-operation' })).rejects.toThrow('Unknown status field')
+  await expect(h.call(I, { operation: 'check', boundary: 'readiness', acceptance: ['journey', 'review'] })).rejects.toThrow('Unknown field')
+  await expect(h.call(I, { operation: 'check', boundary: 'planning' })).rejects.toThrow('Invalid boundary')
   await expect(h.call(I, { operation: 'reconcile', retry: true })).rejects.toThrow('no retry assertions')
   await expect(h.call(I, { operation: 'assign', thread: S, role: 'security' })).rejects.toThrow('coordinator')
 })
@@ -103,20 +106,79 @@ test('rolling reservations share budget across threads, identities and restart, 
   expect((await restarted.status()).budget.available).toBe(1)
 })
 
-test('missing acceptance/reviews corrects deterministically even when classifier unavailable or negative', async () => {
-  const h = await host(); await h.init(); time += W
-  await h.call(I, { operation: 'progress', phase: 'readiness', evidence: ['local tests'], acceptance: ['journey'] })
-  h.setDecide(async () => { throw new Error('disabled provider') })
-  const result = await h.turn(I, 'missing')
-  expect(result.userMessage).toContain('missing_checkpoint')
-  expect(h.decisions).toHaveLength(0)
-  expect((await h.status()).missing).toEqual(['architecture-design', 'architecture-source', 'security-source', 'acceptance:review'])
-  await h.review(A, 'design'); await h.review(A, 'source'); await h.review(S, 'source')
-  await h.call(I, { operation: 'progress', phase: 'readiness', evidence: ['local tests'], acceptance: ['journey', 'review'] })
-  h.setDecide(async () => answer())
-  expect(await h.turn(I, 'ready')).toBeUndefined()
-  expect((await h.status()).ready).toBe(true)
-  expect((await h.handlers['changes.prompt']({ thread: { id: I }, workflow: 'ship' })).append).toContain('explicit authorization')
+test('delegated waits and completed reviewer assignments do not spend effects on global missing state', async () => {
+  for (const unavailable of [false, true]) {
+    const h = await host(); await h.init(); time += W
+    await h.review(A, 'design')
+    await h.call(I, { operation: 'progress', phase: 'readiness', evidence: ['local tests'], acceptance: ['journey'] })
+    h.setDecide(async () => { if (unavailable) throw new Error('disabled provider'); return answer() })
+    for (const who of [I, C, A, S]) {
+      const id = `wait-${who}`
+      const start = await h.start(who, id)
+      expect(start.message.content).toContain('acceptance:review')
+      if (who === A) await h.review(A, 'source')
+      if (who === S) await h.review(S, 'source')
+      if (unavailable && (who === I || who === C)) await expect(h.call(who, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('Blocked readiness checkpoint')
+      expect(await h.end(who, id, { messages: [{ role: 'assistant', id: `${id}-report`, content: [{ type: 'text', text: who === I || who === C ? 'The assigned independent reviews are in flight. Current readiness is incomplete; I will continue after their dispositions.' : 'My current source review is accepted. Other assigned work and delivery acceptance remain pending.' }] }] })).toBeUndefined()
+      if (who === I || who === C) await expect(h.call(who, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('Blocked readiness checkpoint')
+      else await expect(h.call(who, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('Only implementation or coordinator')
+    }
+    const partial = await h.status()
+    expect(partial.missing).toEqual(['acceptance:review'])
+    expect(partial.ready).toBe(false)
+    expect(partial.outbox).toEqual([])
+    expect(partial.budget.available).toBe(2)
+    expect(h.appends).toEqual([])
+    for (const workflow of ['ship', 'push_branch']) {
+      const prompt = await h.handlers['changes.prompt']({ thread: { id: I }, workflow })
+      expect(prompt.append).toContain('boundary=readiness')
+      expect(prompt.append).toContain('acceptance:review')
+      expect(prompt.append).toContain('explicit authorization')
+    }
+    expect((await h.status()).outbox).toEqual([])
+  }
+})
+
+test('explicit gates are read-only, phase independent and cannot be bypassed by exhausted triage or feedback budget', async () => {
+  const h = await host()
+  await expect(h.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('Unbound')
+  await h.init()
+  const initial = await h.status()
+  await expect(h.call(I, { operation: 'check', boundary: 'implementing' })).rejects.toThrow('architecture-design')
+  expect(await h.status()).toEqual(initial)
+  await h.review(A, 'design')
+  h.setDecide(async () => answer('repeated_work'))
+  time += W
+  await h.turn(I, 'effect-one'); await h.turn(C, 'effect-two')
+  h.setDecide(async () => { throw new Error('provider unavailable') })
+  await h.turn(I, 'unavailable-one'); await h.turn(C, 'unavailable-two')
+  expect(h.decisions).toHaveLength(4)
+  expect((await h.status()).budget.available).toBe(0)
+  const restarted = await host(h.dir)
+  for (const phase of ['planning', 'implementing', 'readiness']) {
+    await restarted.call(I, { operation: 'progress', phase, evidence: ['tests'], acceptance: ['journey', 'review'] })
+    const before = await restarted.status()
+    await expect(restarted.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('architecture-source, security-source')
+    expect(await restarted.status()).toEqual(before)
+  }
+  await restarted.review(A, 'source'); await restarted.review(S, 'source')
+  await restarted.call(I, { operation: 'progress', phase: 'implementing', evidence: [], acceptance: ['journey'] })
+  await expect(restarted.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('delivery-evidence, acceptance:review')
+  await restarted.call(I, { operation: 'progress', phase: 'planning', evidence: ['tests'], acceptance: ['journey', 'review'] })
+  const complete = await restarted.status()
+  for (const who of [I, C]) {
+    const result = await restarted.call(who, { operation: 'check', boundary: 'readiness' })
+    expect(result.checked).toBe('readiness')
+    expect(result.ready).toBe(false) // Checking a boundary does not change the reported planning phase.
+    expect(result.authorization).toContain('no publication')
+    expect(await restarted.status()).toEqual(complete)
+  }
+  await restarted.call(I, { operation: 'source', source: 'changed-tree', series: 'uncommitted-1' })
+  await expect(restarted.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('architecture-source, security-source, delivery-evidence, acceptance:journey, acceptance:review')
+  await restarted.call(C, { operation: 'source', source: 'changed-tree', series: 'uncommitted-1', approach: 'new-approach' })
+  await expect(restarted.call(I, { operation: 'check', boundary: 'implementing' })).rejects.toThrow('architecture-design')
+  expect(restarted.decisions).toEqual([])
+  expect(restarted.appends).toEqual([])
 })
 
 test('unsupported fixture stop routes for adjudication while real publication hold leaves unrelated work available', async () => {
@@ -236,6 +298,7 @@ test('missing accounting restores cooldown atomically, corrupt store is preserve
   const broken = await host(brokenDir)
   expect(await broken.start(I, 'ordinary-work')).toEqual({})
   expect((await broken.status()).observation).toBe('unavailable')
+  await expect(broken.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow()
   expect(readFileSync(path, 'utf8')).toBe('not a sqlite database')
 })
 
@@ -253,14 +316,16 @@ test('interrupted SQLite initialization resumes with one committed non-sliding c
   expect((await restarted.status()).budget.available).toBe(0)
 })
 
-test('unavailable triage is explicit and exhausted inference does not suppress mandatory checkpoint correction', async () => {
+test('unavailable triage is explicit and exhausted inference does not suppress deterministic boundary rejection', async () => {
   const h = await host(); await h.init(); time += W
   h.setDecide(async () => { throw new Error('native provider unavailable') })
   for (let n = 0; n < 5; n++) expect(await h.turn(I, `no-provider-${n}`)).toBeUndefined()
   expect(h.decisions).toHaveLength(4)
   expect((await h.status()).audits.every((a: any) => a.state === 'unavailable')).toBe(true)
   await h.call(I, { operation: 'progress', phase: 'implementing', evidence: [], acceptance: [] })
-  expect((await h.turn(I, 'mandatory-design')).userMessage).toContain('missing_checkpoint')
+  await expect(h.call(I, { operation: 'check', boundary: 'implementing' })).rejects.toThrow('architecture-design')
+  expect(await h.turn(I, 'mandatory-design')).toBeUndefined()
+  expect(h.decisions).toHaveLength(4)
 })
 
 test('triage includes bounded prior method evidence and distinguishes repetition from changed-method control', async () => {
@@ -343,8 +408,10 @@ test('restack creates a persisted mandatory security checkpoint during implement
   const restarted = await host(h.dir)
   restarted.setDecide(async () => answer())
   expect((await restarted.status()).missing).toContain('security-post-restack')
-  expect((await restarted.turn(I, 'post-restack')).userMessage).toContain('missing_checkpoint')
-  expect(restarted.decisions).toHaveLength(0)
+  expect((await restarted.call(I, { operation: 'check', boundary: 'implementing' })).checked).toBe('implementing')
+  await expect(restarted.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('security-source')
+  expect(await restarted.turn(I, 'post-restack')).toBeUndefined()
+  expect(restarted.decisions).toHaveLength(1)
   await restarted.call(I, { operation: 'source', source: 'tree-1', series: 'uncommitted-1' })
   expect((await restarted.status()).missing).toContain('security-post-restack')
   await restarted.call(I, { operation: 'progress', phase: 'readiness', evidence: ['tests'], acceptance: ['journey', 'review'] })
@@ -354,7 +421,7 @@ test('restack creates a persisted mandatory security checkpoint during implement
   await restarted.call(I, { operation: 'progress', phase: 'implementing', evidence: ['tests'], acceptance: [] })
   expect((await restarted.status()).missing).toEqual([])
   expect(await restarted.turn(I, 'repair-continues')).toBeUndefined()
-  expect(restarted.decisions).toHaveLength(1)
+  expect(restarted.decisions).toHaveLength(2)
 })
 
 test('substantive corrective-turn work can route a persistent issue; echoes and exhausted feedback cannot recursively audit', async () => {
@@ -475,12 +542,15 @@ test('latest current security changes-requested reopens review through restart a
     restarted.setDecide(async () => { if (unavailable) throw new Error('provider unavailable'); return answer() })
     await restarted.call(I, { operation: 'progress', phase: 'planning', evidence: [], acceptance: [] })
     expect((await restarted.status()).missing).toContain('security-post-restack')
-    expect((await restarted.turn(I, 'reopened-review')).userMessage).toContain('missing_checkpoint')
-    expect(restarted.decisions).toHaveLength(0)
+    expect((await restarted.start(I, 'reopened-review')).message.content).toContain('security-post-restack')
+    await expect(restarted.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('security-source')
+    expect(await restarted.end(I, 'reopened-review')).toBeUndefined()
+    expect(restarted.decisions).toHaveLength(1)
     await expect(restarted.review(I, 'source')).rejects.toThrow('independent reviewer')
     await expect(restarted.call(S, { operation: 'review', kind: 'security', stage: 'source', disposition: 'accepted', identity: { ...identity, source: 'old-source' }, evidence: 'stale acceptance', findings: [] })).rejects.toThrow('Stale')
     expect((await restarted.status()).missing).toContain('security-post-restack')
     await restarted.review(S, 'source')
     expect((await restarted.status()).missing).toEqual([])
+    await expect(restarted.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('architecture-source')
   }
 })

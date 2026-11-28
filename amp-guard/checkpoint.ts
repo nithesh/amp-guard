@@ -44,7 +44,7 @@ function handoffReceipt(e: Effort, from: string, to: string) {
   return { operation: 'handoff', disposition: 'completed', from, successor: to, currentCoordinator: e.coordinator, authority: 'Read-only receipt; the former owner has no restored role or mutation authority.' }
 }
 
-/** Synchronous, role-scoped mutations only. Async effects belong to the plugin adapter. */
+/** Synchronous, role-scoped checks and reports. Async effects belong to the plugin adapter. */
 export function checkpoint(store: Store, caller: string, raw: Record<string, unknown>): unknown {
   return store.transaction(() => {
     const op = text(raw.operation, 'operation', 40)
@@ -78,6 +78,14 @@ export function checkpoint(store: Store, caller: string, raw: Record<string, unk
     const worker = () => { if (role !== 'implementation' && role !== 'coordinator') throw new Error('Only implementation or coordinator may report progress') }
     switch (op) {
       case 'status': exact(raw, ['operation']); return status(e, role)
+      case 'check': {
+        if (role !== 'implementation' && role !== 'coordinator') throw new Error('Only implementation or coordinator may check an effort boundary')
+        exact(raw, ['operation', 'boundary'])
+        if (raw.boundary !== 'implementing' && raw.boundary !== 'readiness') throw new Error('Invalid boundary: use implementing or readiness')
+        const needed = missing({ ...e, phase: raw.boundary }).filter(c => raw.boundary === 'readiness' || c === 'architecture-design')
+        if (needed.length) throw new Error(`Blocked ${raw.boundary} checkpoint: ${needed.join(', ')}. Obtain the missing independent dispositions/evidence before crossing this boundary; continue unrelated authorized work. A classifier result cannot waive this gate.`)
+        return { ...status(e, role), checked: raw.boundary }
+      }
       case 'assign': {
         coordinator(); exact(raw, ['operation', 'thread', 'role'])
         const thread = text(raw.thread, 'thread', 50)
