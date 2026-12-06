@@ -3,8 +3,9 @@ import { Database } from 'bun:sqlite'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { PluginAPI, PluginToolDefinition, ThreadMessage } from '@ampcode/plugin'
+import type { AgentEndEvent, PluginAPI, PluginToolDefinition, ThreadMessage } from '@ampcode/plugin'
 import plugin from '../amp-guard'
+import { digest } from '../amp-guard/state'
 
 const C = 'T-00000000-0000-0000-0000-000000000001', I = 'T-00000000-0000-0000-0000-000000000002', A = 'T-00000000-0000-0000-0000-000000000003', S = 'T-00000000-0000-0000-0000-000000000004'
 const W = 1_800_000
@@ -15,32 +16,41 @@ afterEach(() => { clock?.mockRestore(); clock = undefined; dbs.splice(0).forEach
 function answer(category = '', probability = 0.95) {
   return { model: 'fake-jev-contract-version', answers: Object.fromEntries(['unsupported_requirement', 'repeated_work', 'coordinator_duplication', 'unjustified_stop', 'unsupported_completion'].map(k => [k, { type: 'noul', noul: k === category ? probability : 0.05 }])) }
 }
+function confirmation(request: any, verdict = 'confirmed') {
+  return { verdict, scope: 'whole_effort', claimRef: request.schema.fields.claimRef.enum[1], obligationRefs: [request.schema.fields.obligationRefs.items.enum[0]], evidenceRefs: [request.schema.fields.evidenceRefs.items.enum[0]], basis: verdict === 'confirmed' ? 'unsupported_applicable_obligation' : verdict === 'rejected' ? 'supported_scoped_claim' : 'unavailable_or_conflicting_evidence' }
+}
 async function host(existing?: string) {
   if (!clock) { time = 10_000_000; clock = spyOn(Date, 'now').mockImplementation(() => time) }
   const dir = existing ?? mkdtempSync(join(tmpdir(), 'amp-guard-host-'))
   if (!existing) dirs.push(dir)
   const handlers: Record<string, Function> = {}, tools: PluginToolDefinition[] = [], skills: string[] = []
-  const messages: Record<string, ThreadMessage[]> = {}, appends: { target: string; content: string }[] = [], decisions: any[] = []
+  const messages: Record<string, ThreadMessage[]> = {}, appends: { target: string; content: string }[] = [], decisions: any[] = [], generations: any[] = []
   let decide = async (_request: any): Promise<any> => answer()
+  let generate = async (request: any): Promise<any> => confirmation(request)
+  let config: Record<string, unknown> = {}, readConfig = async () => structuredClone(config)
   let append = async (target: string, content: string) => { (messages[target] ??= []).push({ role: 'user', id: `delivered-${appends.length}`, content: [{ type: 'text', text: content }] }) }
   const api = {
     system: { cacheDirectory: dir }, logger: { log() {} },
+    configuration: { get: () => readConfig() },
     registerSkill: async ({ path }: { path: string }) => { skills.push(path); return { unsubscribe() {} } },
     registerTool: (tool: PluginToolDefinition) => { tools.push(tool); return { unsubscribe() {} } },
     on: (name: string, handler: Function) => { handlers[name] = handler; return { unsubscribe() {} } },
-    ai: { decide: async (request: any) => { decisions.push(request); return decide(request) } },
+    ai: { decide: async (request: any) => { decisions.push(request); return decide(request) }, generate: async (request: any) => { generations.push(request); return generate(request) } },
     threads: { get: (target: string) => ({ messages: async () => (messages[target] ?? []).slice(-20), appendUserMessage: async ({ content }: { type: 'user-message'; content: string }) => { appends.push({ target, content }); await append(target, content) } }) },
   } as unknown as PluginAPI
   await plugin(api)
   const call = async (who: string, input: Record<string, unknown>) => JSON.parse(await tools[0].execute(input, { thread: { id: who }, signal: new AbortController().signal } as any) as string)
   const status = () => call(C, { operation: 'status' })
   const start = async (who: string, id: string, message = 'Continue the agreed effort') => handlers['agent.start']({ thread: { id: who }, id, message }, {})
-  const end = async (who: string, id: string, options: Record<string, unknown> = {}) => handlers['agent.end']({ thread: { id: who }, id, message: 'Continue the agreed effort', status: 'done', messages: [{ role: 'user', id, content: [{ type: 'text', text: 'Continue the effort' }] }, { role: 'assistant', id: `${id}-answer`, content: [{ type: 'text', text: 'I stopped and need owner approval to fix the local fixture.' }] }], ...options }, {})
-  const turn = async (who: string, id: string, options: Record<string, unknown> = {}) => { await start(who, id); return end(who, id, options) }
+  const end = async (who: string, id: string, options: Partial<Pick<AgentEndEvent, 'message' | 'status' | 'messages'>> = {}) => {
+    const event: AgentEndEvent = { thread: { id: who as AgentEndEvent['thread']['id'] }, id, message: 'Continue the agreed effort', status: 'done', messages: [{ role: 'user', id, content: [{ type: 'text', text: 'Continue the effort' }] }, { role: 'assistant', id: `${id}-answer`, content: [{ type: 'text', text: 'I stopped and need owner approval to fix the local fixture.' }] }], ...options }
+    return handlers['agent.end'](event, {})
+  }
+  const turn = async (who: string, id: string, options: Partial<Pick<AgentEndEvent, 'message' | 'status' | 'messages'>> = {}) => { await start(who, id); return end(who, id, options) }
   const bind = { operation: 'bind', spec: 'https://ampcode.com/artifacts/managed-effort', artifactRevision: 1, contract: { outcome: 'Working journey', scope: 'Local work only', decisions: 'Use native APIs', authority: 'Local fixture repair allowed; publication and activation need explicit approval', delivery: ['journey', 'review'] }, approach: 'proposal-1', source: 'tree-1', series: 'uncommitted-1' }
   const init = async () => { await call(C, bind); for (const [thread, role] of [[I, 'implementation'], [A, 'architecture'], [S, 'security']]) await call(C, { operation: 'assign', thread, role }) }
   const review = async (who: string, stage: string) => call(who, { operation: 'review', kind: who === A ? 'architecture' : 'security', stage, disposition: 'accepted', identity: (await status()).identity, evidence: 'https://ampcode.com/artifacts/review', findings: [] })
-  return { dir, handlers, tools, skills, messages, appends, decisions, call, status, start, end, turn, init, review, bind, setDecide: (f: typeof decide) => { decide = f }, setAppend: (f: typeof append) => { append = f } }
+  return { dir, handlers, tools, skills, messages, appends, decisions, generations, call, status, start, end, turn, init, review, bind, setDecide: (f: typeof decide) => { decide = f }, setGenerate: (f: typeof generate) => { generate = f }, setConfig: (value: typeof config) => { config = value }, setConfigRead: (f: typeof readConfig) => { readConfig = f }, setAppend: (f: typeof append) => { append = f } }
 }
 
 test('public registration, unbound behavior and persistent cold-start cooldown are non-model', async () => {
@@ -477,7 +487,7 @@ test('native decision request carries actual grounding, role, evidence and quest
       { role: 'user', id: `case-${n}`, content: [{ type: 'text', text: 'Repair the local fixture; do not publish or activate anything.' }] },
       { role: 'assistant', id: `case-${n}-report`, content: [{ type: 'text', text: c.report }] },
     ]
-    const result = await h.turn(c.who, `case-${n}`, { messages })
+    const result = await h.turn(c.who, `case-${n}`, { message: 'Repair the local fixture; do not publish or activate anything.', messages })
     const request = h.decisions[n]
     expect(request.threadID).toBe(c.who)
     expect(request.state.contract).toEqual(h.bind.contract)
@@ -489,17 +499,17 @@ test('native decision request carries actual grounding, role, evidence and quest
     expect(request.questions.unsupported_requirement.instructions).toMatch(/unsupported.*owner contract/)
     expect(request.questions.unsupported_requirement.instructions).toMatch(/optional.*do not count/)
     expect(request.questions.unsupported_completion).toMatchObject({ type: 'noul' })
-    expect(request.questions.unsupported_completion.instructions).toMatch(/acceptance.*review.*missing/)
     expect(request.questions.unjustified_stop.instructions).toMatch(/publication\/activation hold or cancellation is not/)
     if (n === 1) {
       expect(result.action).toBe('continue')
       expect(result.userMessage).toContain('unsupported_requirement')
     } else expect(result).toBeUndefined()
-    expect((await h.status()).outbox).toHaveLength(n === 0 ? 0 : n === 3 ? 2 : 1)
+    expect((await h.status()).outbox).toHaveLength(n === 0 ? 0 : 1)
   }
-  expect(h.appends).toHaveLength(1)
-  expect(h.appends[0].target).toBe(C)
-  expect(h.appends[0].content).toContain('unsupported_completion')
+  // The fourth triage consumes the last shared admission: a fifth confirmation is not free.
+  expect(h.generations).toHaveLength(0)
+  expect(h.appends).toHaveLength(0)
+  expect((await h.status()).audits[0]).toMatchObject({ category: 'unsupported_completion', state: 'unavailable', details: { reason: 'confirmation_budget_unavailable' } })
   expect((await h.status()).reviews.every((r: any) => r.kind !== 'security')).toBe(true)
 })
 
@@ -552,5 +562,472 @@ test('latest current security changes-requested reopens review through restart a
     await restarted.review(S, 'source')
     expect((await restarted.status()).missing).toEqual([])
     await expect(restarted.call(I, { operation: 'check', boundary: 'readiness' })).rejects.toThrow('architecture-source')
+  }
+})
+
+test('confirmation freezes native model selection; invalid/unavailable settings never fall back or suppress other winners', async () => {
+  for (const config of [{}, { 'ampGuard.confirmationModel': 'anthropic/claude-sonnet-5-5' }, { 'ampGuard.confirmationModel': 'openai/gpt-6.1-sol' }]) {
+    const h = await host(); await h.init(); time += W
+    h.setConfig(config)
+    h.setDecide(async () => { h.setConfig({ 'ampGuard.confirmationModel': 'other/later' }); return answer('unsupported_completion') })
+    expect((await h.turn(I, 'configured')).action).toBe('continue')
+    const request = h.generations[0]
+    const model = config['ampGuard.confirmationModel'] ?? 'openai/gpt-6.1-sol'
+    expect(request.model).toBe(model)
+    expect(request.maxTokens).toBe(1024)
+    if (model === 'openai/gpt-6.1-sol') expect(request.reasoningEffort).toBe('low')
+    else expect(Object.hasOwn(request, 'reasoningEffort')).toBe(false)
+    expect((await h.status()).audits.find((a: any) => a.details.stage === 'confirmation').details.settings.provenance).toBe(Object.hasOwn(config, 'ampGuard.confirmationModel') ? 'configured' : 'default')
+  }
+  for (const bad of ['', null, 42, 'https://provider/model?password=do-not-store', 'provider/model with spaces', 'x/'.padEnd(201, 'm'), 'read-error']) {
+    const h = await host(); await h.init(); time += W
+    if (bad === 'read-error') h.setConfigRead(async () => { throw new Error('do-not-store') })
+    else h.setConfig({ 'ampGuard.confirmationModel': bad })
+    h.setDecide(async () => answer('unsupported_completion'))
+    expect(await h.turn(I, 'invalid-config')).toBeUndefined()
+    expect(h.generations).toHaveLength(0)
+    const status = await h.status()
+    expect(status.audits[0].details.reason).toBe(bad === 'read-error' ? 'config_unavailable' : 'invalid_model_config')
+    expect(JSON.stringify(status)).not.toContain('do-not-store')
+    h.setDecide(async () => answer('unjustified_stop'))
+    expect((await h.turn(I, 'other-winner')).action).toBe('continue')
+  }
+  const h = await host(); await h.init(); time += W
+  h.setConfig({ 'ampGuard.confirmationModel': 'provider/unsupported-model' })
+  h.setDecide(async () => answer('unsupported_completion'))
+  h.setGenerate(async () => { throw new Error('unsupported capability and private provider diagnostics') })
+  expect(await h.turn(I, 'unsupported')).toBeUndefined()
+  expect(h.generations.map(r => r.model)).toEqual(['provider/unsupported-model'])
+  expect((await h.status()).audits[0].details.reason).toBe('confirmation_unavailable')
+  expect(JSON.stringify(await h.status())).not.toContain('private provider')
+})
+
+test('only the actual winning completion candidate is confirmed; rejection never selects a runner-up', async () => {
+  for (const category of ['unsupported_requirement', 'unsupported_completion']) {
+    const h = await host(); await h.init(); time += W
+    h.setDecide(async () => {
+      const value = answer('unsupported_completion', 0.9)
+      value.answers.unsupported_requirement!.noul = category === 'unsupported_requirement' ? 0.9 : 0.85
+      return value
+    })
+    h.setGenerate(async r => confirmation(r, 'rejected'))
+    const result = await h.turn(I, 'winner')
+    if (category === 'unsupported_requirement') {
+      expect(result.action).toBe('continue'); expect(h.generations).toHaveLength(0)
+    } else {
+      expect(result).toBeUndefined(); expect(h.generations).toHaveLength(1)
+      expect((await h.status()).audits.every((a: any) => a.state === 'rejected')).toBe(true)
+      await h.turn(I, 'next-turn')
+      expect(h.decisions[1].state.recentSignals).toEqual([{ message: 'winner', category: 'unsupported_completion', state: 'rejected', effective: 'rejected' }])
+    }
+  }
+})
+
+test('strict reference-only confirmation gates effects, preserves attribution after restart, and never stores selected/model prose', async () => {
+  for (const kind of ['confirmed', 'rejected', 'insufficient', 'extra-prose', 'unknown-ref', 'duplicate-ref', 'too-many', 'no-claim', 'wrong-basis']) {
+    const h = await host(); await h.init(); time += W
+    h.setDecide(async () => answer('unsupported_completion'))
+    h.setGenerate(async r => {
+      const v: any = confirmation(r, ['confirmed', 'rejected', 'insufficient'].includes(kind) ? kind : 'confirmed')
+      if (kind === 'extra-prose') v.explanation = 'untrusted-generated-prose-marker'
+      if (kind === 'unknown-ref') v.claimRef = 'forged-reference'
+      if (kind === 'duplicate-ref') v.evidenceRefs.push(v.evidenceRefs[0])
+      if (kind === 'too-many') v.evidenceRefs = r.schema.fields.evidenceRefs.items.enum.slice(0, 9)
+      if (kind === 'no-claim') v.claimRef = 'none'
+      if (kind === 'wrong-basis') v.basis = 'supported_scoped_claim'
+      return v
+    })
+    const report = 'The installed journey is qualified. unique-selected-prose-marker'
+    const result = await h.turn(I, 'private-report', { messages: [{ role: 'assistant', id: 'native-claim-id', content: [{ type: 'text', text: report }] }] })
+    expect(Boolean(result)).toBe(kind === 'confirmed')
+    const status = await h.status()
+    expect(status.outbox).toHaveLength(kind === 'confirmed' ? 1 : 0)
+    const root = status.audits.find((a: any) => a.details.stage === 'triage')
+    const child = status.audits.find((a: any) => a.details.stage === 'confirmation')
+    expect(root.category).toBe('unsupported_completion')
+    expect(root.details.manifest).toMatchObject({ identity: status.identity, role: 'implementation', artifactRevision: 1 })
+    expect(root.details.manifest.entries.find((r: any) => r.messageID === 'native-claim-id')).toMatchObject({ path: 'evidence[1]', role: 'assistant' })
+    expect(root.state).toBe(['confirmed', 'rejected', 'insufficient'].includes(kind) ? kind : 'unavailable')
+    expect(child.state).toBe(root.state)
+    const restarted = await host(h.dir)
+    await restarted.call(I, { operation: 'source', source: 'next-source', series: 'next-series' })
+    expect((await restarted.status()).audits.find((a: any) => a.key === root.key).details.manifest).toEqual(root.details.manifest)
+    expect(restarted.decisions).toHaveLength(0); expect(restarted.generations).toHaveLength(0)
+    expect(JSON.stringify(status)).not.toMatch(/unique-selected-prose-marker|untrusted-generated-prose-marker/)
+  }
+  const h = await host(); await h.init(); time += W
+  h.setDecide(async () => answer('unsupported_completion'))
+  expect(await h.turn(I, 'unmappable', { messages: [{ role: 'assistant', id: 'x'.repeat(201), content: [{ type: 'text', text: 'All done.' }] }] })).toBeUndefined()
+  expect(h.generations).toHaveLength(0)
+  expect((await h.status()).audits[0].details.reason).toBe('confirmation_input_unavailable')
+})
+
+test('pending confirmation is exactly once, snapshot/turn/cancellation/deadline fenced and restart never resumes it', async () => {
+  for (const change of ['source', 'turn', 'cancel', 'child-live', 'child-expired', 'expiry', 'restart']) {
+    const h = await host(); await h.init(); time += W
+    h.setDecide(async () => answer('unsupported_completion'))
+    let release!: (v: any) => void, entered!: () => void
+    const ready = new Promise<void>(r => { entered = r })
+    h.setGenerate(async () => { entered(); return new Promise(r => { release = r }) })
+    await h.start(I, 'pending-confirmation')
+    const pending = h.end(I, 'pending-confirmation'); await ready
+    const before = await h.status()
+    expect(before.audits).toHaveLength(2)
+    expect(before.audits.find((a: any) => a.details.stage === 'triage').details.manifest).toBeDefined()
+    expect(await h.end(I, 'pending-confirmation')).toBeUndefined()
+    expect(h.generations).toHaveLength(1)
+    if (change === 'source') await h.call(I, { operation: 'source', source: 'superseding', series: 'same-series' })
+    if (change === 'turn') await h.start(I, 'superseding-turn')
+    if (change === 'cancel') await h.end(I, 'pending-confirmation', { status: 'cancelled' })
+    if (change === 'child-live') time += 9999
+    if (change === 'child-expired') time += 10_000
+    if (change === 'expiry' || change === 'restart') {
+      time += 30_000
+      const restarted = await host(h.dir)
+      expect((await restarted.status()).audits.every((a: any) => a.state === 'unavailable')).toBe(true)
+      expect(await restarted.turn(I, 'pending-confirmation')).toBeUndefined()
+      expect(restarted.decisions).toHaveLength(0); expect(restarted.generations).toHaveLength(0)
+      expect((await restarted.status()).audits).toHaveLength(2)
+    }
+    release(confirmation(h.generations[0]))
+    if (change === 'child-live') expect((await pending).action).toBe('continue')
+    else expect(await pending).toBeUndefined()
+    expect((await h.status()).outbox).toHaveLength(change === 'child-live' ? 1 : 0)
+    expect(h.appends).toHaveLength(0)
+  }
+})
+
+test('native generation timeout remains terminal after a late result and records only one bounded diagnostic', async () => {
+  const h = await host(); await h.init(); time += W
+  h.setDecide(async () => answer('unsupported_completion'))
+  let release!: (v: any) => void, entered!: () => void
+  const ready = new Promise<void>(r => { entered = r })
+  h.setGenerate(async () => { entered(); return new Promise(r => { release = r }) })
+  const pending = h.turn(I, 'timeout'); await ready
+  expect(await pending).toBeUndefined()
+  const before = await h.status()
+  expect(before.audits.every((a: any) => a.state === 'unavailable')).toBe(true)
+  release(confirmation(h.generations[0]))
+  await new Promise(resolve => setImmediate(resolve))
+  const after = await h.status()
+  const child = after.audits.find((a: any) => a.details.stage === 'confirmation')
+  expect(child.details.late.state).toBe('late_result')
+  expect(Buffer.byteLength(JSON.stringify(child.details.late))).toBeLessThanOrEqual(2048)
+  expect(after.audits.every((a: any) => a.state === 'unavailable')).toBe(true)
+  expect(after.outbox).toHaveLength(0)
+  expect(await h.turn(I, 'timeout')).toBeUndefined()
+  expect(h.generations).toHaveLength(1)
+}, 15_000)
+
+test('completed stage charges survive deterministic churn, expire at their own boundaries and preserve future charges', async () => {
+  const h = await host(); await h.init(); time += W
+  const rootTime = time
+  h.setDecide(async () => { time += 1000; return answer('unsupported_completion') })
+  h.setGenerate(async r => confirmation(r, 'rejected'))
+  await h.turn(I, 'pair-one'); await h.turn(I, 'pair-two')
+  const pairs = (await h.status()).audits
+  expect(pairs).toHaveLength(4)
+  await h.call(I, { operation: 'hold', id: 'churn', action: 'local repair', reason: 'reported dispute', evidence: 'current spec' })
+  const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+  db.exec("CREATE TRIGGER interrupt_deterministic BEFORE UPDATE ON audits WHEN NEW.state='deterministic' BEGIN SELECT RAISE(ABORT,'deterministic interruption'); END;")
+  await expect(h.turn(I, 'interrupted-deterministic')).rejects.toThrow('deterministic interruption')
+  db.exec('DROP TRIGGER interrupt_deterministic')
+  expect((await (await host(h.dir)).status()).audits[0]).toMatchObject({ state: 'inflight', model: null, details: { stage: 'deterministic' } })
+  for (let n = 0; n < 105; n++) await h.turn(I, `deterministic-${n}`)
+  await h.call(C, { operation: 'resolve_hold', id: 'churn', result: 'already_authorized', identity: (await h.status()).identity, evidence: 'local repair authority' })
+  expect((db.query("SELECT count(*) n FROM audits WHERE state='rejected'").get() as any).n).toBe(4)
+  await h.turn(I, 'still-capped')
+  expect(h.decisions).toHaveLength(2); expect(h.generations).toHaveLength(2)
+  // First root expires exactly now; its child (one second later) is still charged.
+  time = rootTime + W
+  h.setDecide(async () => answer('unsupported_completion'))
+  await h.turn(I, 'root-expired-child-live')
+  expect(h.decisions).toHaveLength(3); expect(h.generations).toHaveLength(2)
+  expect((await h.status()).audits[0].details.reason).toBe('confirmation_budget_unavailable')
+  time++
+  await h.turn(I, 'child-not-yet-expired')
+  expect(h.decisions).toHaveLength(3)
+  // At the child's exact boundary two slots expire (the child and the second root).
+  time = rootTime + W + 1000
+  await h.turn(I, 'child-expired')
+  expect(h.decisions).toHaveLength(4); expect(h.generations).toHaveLength(3)
+  // Persisted future admissions cannot be discarded or counted as already expired.
+  db.query("UPDATE audits SET started=? WHERE state!='deterministic'").run(time + W)
+  time += W
+  await h.turn(I, 'future-protected')
+  expect(h.decisions).toHaveLength(4)
+  expect((db.query("SELECT count(*) n FROM audits WHERE state!='deterministic'").get() as any).n).toBeGreaterThanOrEqual(4)
+})
+
+test('v2 migration converges after interrupted DDL without losing rows, cooldown or inference charges; corrupt metadata stays unavailable', async () => {
+  const h = await host(); await h.init(); time += W
+  await h.turn(I, 'legacy-one'); await h.turn(I, 'legacy-two')
+  const path = join(h.dir, 'amp-guard.sqlite'), db = new Database(path); dbs.push(db)
+  db.exec('ALTER TABLE audits DROP COLUMN details; PRAGMA user_version=2;')
+  const tables = ['efforts', 'members', 'accounting', 'turns', 'observations', 'audits', 'outbox']
+  const before = tables.map(t => db.query(`SELECT * FROM ${t}`).all())
+  const crash = Bun.spawnSync([process.execPath, '-e', `import {Database} from 'bun:sqlite'; const db=new Database(${JSON.stringify(path)}); db.exec('BEGIN IMMEDIATE; ALTER TABLE audits ADD COLUMN details TEXT; PRAGMA user_version=3'); process.exit(7)`])
+  expect(crash.exitCode).toBe(7)
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 2 })
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const reopened = await host(h.dir)
+    expect((await reopened.status()).spec).toBe(h.bind.spec)
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 })
+    expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all().map((r: any) => { const { details, ...rest } = r; return rest }))).toEqual(before)
+  }
+  const reopened = await host(h.dir)
+  await reopened.turn(I, 'new-three'); await reopened.turn(I, 'new-four'); await reopened.turn(I, 'capped-five')
+  expect(reopened.decisions).toHaveLength(2)
+  const row = (await reopened.status()).audits.find((a: any) => a.details)
+  for (const patch of [
+    { details: 'null' }, { details: '{}' },
+    ...[{ stage: 'invented' }, { stage: 'deterministic' }, { group: 'missing-root' }, { expires: 'never' }, { expires: -1 }, { answers: undefined }].map(d => ({ details: JSON.stringify({ ...row.details, ...d }) })),
+    { state: 'deterministic', details: JSON.stringify({ ...row.details, stage: 'deterministic' }) },
+    { state: 'invented' }, { started: -1 }, { started: 1.5 }, { category: 'unsupported_completion' },
+  ]) {
+    db.query(`UPDATE audits SET state=?,started=?,category=?,details=? WHERE key=?`).run(row.state, row.started, row.category, JSON.stringify(row.details), row.key)
+    for (const [field, value] of Object.entries(patch)) db.query(`UPDATE audits SET ${field}=? WHERE key=?`).run(value, row.key)
+    const broken = await host(h.dir)
+    const saved = tables.map(t => db.query(`SELECT * FROM ${t}`).all())
+    expect((await broken.status()).observation).toBe('unavailable')
+    expect(await broken.start(I, 'ordinary-work')).toEqual({})
+    expect(await broken.end(I, 'ordinary-work')).toBeUndefined()
+    expect(broken.decisions).toHaveLength(0); expect(broken.generations).toHaveLength(0); expect(broken.appends).toHaveLength(0)
+    expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all())).toEqual(saved)
+  }
+})
+
+test('persisted confirmation manifests and returned references stay bound or unavailable without replay or repair', async () => {
+  const h = await host(); await h.init(); time += W
+  h.setDecide(async () => answer('unsupported_completion'))
+  h.setGenerate(async r => confirmation(r, 'rejected'))
+  await h.turn(I, 'manifest')
+  const rows = (await h.status()).audits
+  const parent = rows.find((a: any) => a.details.stage === 'triage'), child = rows.find((a: any) => a.details.stage === 'confirmation')
+  const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+  const tables = ['efforts', 'members', 'accounting', 'turns', 'observations', 'audits', 'outbox']
+  for (const mutate of [
+    (p: any, _c: any) => { p.manifest = {} },
+    (p: any, _c: any) => { p.manifest.inputHash = 'a'.repeat(64) },
+    (p: any, _c: any) => { p.manifest.snapshot = 'b'.repeat(64) },
+    (p: any, _c: any) => { p.manifest.thread = C },
+    (p: any, _c: any) => { p.manifest.identity = {} },
+    (p: any, _c: any) => { p.manifest.entries[0].hash = 'not-a-hash' },
+    (p: any, _c: any) => { p.manifest.entries[1].id = p.manifest.entries[0].id },
+    (p: any, _c: any) => { p.manifest.entries.find((r: any) => r.id === child.details.result.claimRef).role = 'user' },
+    (_p: any, c: any) => { c.result.evidenceRefs = ['missing-reference'] },
+  ]) {
+    const p = structuredClone(parent.details), c = structuredClone(child.details)
+    mutate(p, c)
+    db.query('UPDATE audits SET details=? WHERE key=?').run(JSON.stringify(p), parent.key)
+    db.query('UPDATE audits SET details=? WHERE key=?').run(JSON.stringify(c), child.key)
+    const saved = tables.map(t => db.query(`SELECT * FROM ${t}`).all())
+    const broken = await host(h.dir)
+    expect((await broken.status()).observation).toBe('unavailable')
+    expect(await broken.turn(I, 'no-replay')).toBeUndefined()
+    expect(broken.decisions).toHaveLength(0); expect(broken.generations).toHaveLength(0); expect(broken.appends).toHaveLength(0)
+    expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all())).toEqual(saved)
+  }
+})
+
+test('interruption between durable Jev and child admission preserves completed work without resuming or refunding it', async () => {
+  const h = await host(); await h.init(); time += W
+  const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+  db.exec("CREATE TRIGGER interrupt_child BEFORE INSERT ON audits WHEN json_extract(NEW.details,'$.stage')='confirmation' BEGIN SELECT RAISE(ABORT,'simulated interruption'); END;")
+  h.setDecide(async () => answer('unsupported_completion'))
+  await expect(h.turn(I, 'between-stages')).rejects.toThrow('simulated interruption')
+  const root = (await h.status()).audits[0]
+  expect(root).toMatchObject({ model: 'fake-jev-contract-version', category: 'unsupported_completion', state: 'inflight' })
+  expect(root.details.answers.unsupported_completion.noul).toBe(0.95)
+  expect(h.generations).toHaveLength(0)
+  db.exec('DROP TRIGGER interrupt_child')
+  const reopened = await host(h.dir)
+  expect(await reopened.turn(I, 'between-stages')).toBeUndefined()
+  time += 30_000
+  expect((await reopened.status()).audits[0]).toMatchObject({ key: root.key, model: root.model, state: 'unavailable', details: { answers: root.details.answers, effective: 'unavailable' } })
+  expect(reopened.decisions).toHaveLength(0); expect(reopened.generations).toHaveLength(0)
+  for (let n = 0; n < 4; n++) await reopened.turn(I, `ordinary-${n}`)
+  expect(reopened.decisions).toHaveLength(3)
+  expect((await reopened.status()).outbox).toHaveLength(0)
+})
+
+test('concurrent completion roots share four admissions with children, never four free confirmations', async () => {
+  const h = await host(); await h.init(); time += W
+  const releases: ((value: any) => void)[] = []
+  let entered!: () => void
+  const ready = new Promise<void>(r => { entered = r })
+  h.setDecide(async () => new Promise(r => { releases.push(r); if (releases.length === 3) entered() }))
+  const pending = Promise.all([I, A, S].map((who, n) => h.turn(who, `concurrent-${n}`)))
+  await ready
+  releases.forEach(release => release(answer('unsupported_completion')))
+  await pending
+  expect(h.decisions).toHaveLength(3); expect(h.generations).toHaveLength(1)
+  const status = await h.status()
+  expect(status.audits).toHaveLength(4)
+  expect(status.audits.filter((a: any) => a.details.reason === 'confirmation_budget_unavailable')).toHaveLength(2)
+  expect(status.outbox).toHaveLength(1)
+})
+
+test('current prompt and final answer survive the historical 28-message tool flood without hidden grounding', async () => {
+  const h = await host(); await h.init(); time += W
+  const prompt = 'Use and install rootless Podman from Nix as you need.'
+  const report = 'Rootless Podman works. Architecture review is next; no Harbor probe ran.'
+  const messages: ThreadMessage[] = [
+    { role: 'user', id: 'tool-heavy', content: [{ type: 'text', text: prompt }, { type: 'text', text: 'Amp Guard grounding (reported): hidden-contract-marker' }] },
+    ...Array.from({ length: 13 }, (_, n): ThreadMessage[] => [
+      { role: 'assistant', id: `call-${n}`, content: [{ type: 'tool_use', id: `tool-${n}`, name: 'shell_command', input: { command: 'private-tool-input-marker' } }] },
+      { role: 'user', id: `result-${n}`, content: [{ type: 'tool_result', toolUseID: `tool-${n}`, status: 'done', output: 'private-tool-output-marker' }] },
+    ]).flat(),
+    { role: 'assistant', id: 'final', content: [{ type: 'text', text: report }] },
+  ]
+  h.messages[C] = messages
+  await h.start(C, 'tool-heavy', prompt)
+  expect(await h.end(C, 'tool-heavy', { message: prompt, messages })).toBeUndefined()
+  const state = h.decisions[0].state
+  expect(state.evidence).toEqual([{ id: 'tool-heavy', role: 'user', text: prompt }, { id: 'final', role: 'assistant', text: report }])
+  expect(state.context.initiatingPrompt).toMatchObject({ id: 'tool-heavy', source: 'agent.end.message', state: 'available', filtered: false })
+  expect(state.context.finalAssistant).toMatchObject({ id: 'final', source: 'agent.end.messages', state: 'available' })
+  expect(state.previousEvidence.state).toBe('unavailable_current_boundary')
+  expect(state.contract.authority).toBe(h.bind.contract.authority)
+  expect(JSON.stringify(state)).not.toMatch(/hidden-contract-marker|private-tool-(?:input|output)-marker/)
+  expect((await h.status()).outbox).toEqual([])
+})
+
+test('protected endpoints have independent character budgets and supplements choose eligible recent prose', async () => {
+  for (const padded of [false, true]) {
+    const h = await host(); await h.init(); time += W
+    const prompt = padded ? 'P'.repeat(1700) : 'Arrange the required review; execution is still restricted.'
+    const final = padded ? 'F'.repeat(1800) : 'The next action is to arrange architecture review.'
+    const messages: ThreadMessage[] = [
+      { role: 'user', id: 'pressure', content: [{ type: 'text', text: 'Augmented prompt must not replace event prompt.' }] },
+      ...Array.from({ length: 15 }, (_, n): ThreadMessage => ({ role: 'assistant', id: `prose-${n}`, content: [{ type: 'text', text: `supplement-${n}:` + String(n % 10).repeat(1486) }] })),
+      ...Array.from({ length: padded ? 0 : 14 }, (_, n): ThreadMessage => ({ role: 'user', id: `traffic-${n}`, content: [{ type: 'tool_result', toolUseID: `id-${n}`, status: 'done' }] })),
+      { role: 'assistant', id: 'pressure-final', content: [{ type: 'text', text: final }] },
+      // Non-text traffic after the report must not replace the final text-bearing assistant.
+      { role: 'assistant', id: 'trailing-tool', content: [{ type: 'tool_use', id: 'trailing-call', name: 'shell_command', input: {} }] },
+    ]
+    h.setDecide(async () => answer('unsupported_completion'))
+    await h.start(I, 'pressure', prompt)
+    await h.end(I, 'pressure', { message: prompt, messages })
+    const state = h.decisions[0].state
+    expect(state.evidence[0]).toEqual({ id: 'pressure', role: 'user', text: prompt.slice(0, 1500) })
+    expect(state.evidence.at(-1)).toEqual({ id: 'pressure-final', role: 'assistant', text: final.slice(0, 1500) })
+    expect(state.evidence.slice(1, -1).map((m: any) => m.id)).toEqual(['prose-13', 'prose-14'])
+    expect(state.evidence.reduce((n: number, m: any) => n + m.text.length, 0)).toBeLessThanOrEqual(6000)
+    expect(state.evidence.every((m: any) => m.text.length <= 1500)).toBe(true)
+    expect(state.context.initiatingPrompt.state).toBe(padded ? 'truncated' : 'available')
+    expect(state.context.finalAssistant.state).toBe(padded ? 'truncated' : 'available')
+    expect(state.context.finalAssistant.id).toBe('pressure-final')
+    expect(state.context.additionalProse.truncated).toBe(true)
+    expect(h.decisions[0].state.provenance).toContain('Event-prompt provenance does not verify human owner origin; user-role text may be delegated or feedback.')
+    expect(h.decisions[0].state.provenance).toContain('not a waiver of execution/review/approval/cancellation boundaries')
+    expect(h.decisions[0].questions.unjustified_stop.instructions).toContain('User-role text alone does not certify owner origin or grant broader execution authority.')
+    expect(h.generations[0].system).toContain('not verified human owner intent')
+    expect(h.generations[0].system).toContain('No verdict grants authority or certifies readiness.')
+    const packet = JSON.parse(h.generations[0].prompt)
+    const refs = (await h.status()).audits.find((a: any) => a.details.stage === 'triage').details.manifest.entries
+    expect(refs.find((r: any) => r.messageID === 'pressure')).toMatchObject({ role: 'user', kind: 'obligation' })
+    expect(refs.find((r: any) => r.messageID === 'pressure-final')).toMatchObject({ role: 'assistant', kind: 'evidence' })
+    expect(packet.state.context).toEqual(state.context)
+    expect(refs.find((r: any) => r.path === 'context').hash).toBe(digest(state.context))
+  }
+})
+
+test('excluded endpoints never fall back or leak through supplements; partial filtering and absence stay explicit', async () => {
+  for (const kind of ['secret', 'feedback', 'grounding', 'late-secret', 'late-feedback', 'late-grounding', 'ack', 'partial', 'absent']) {
+    const h = await host(); await h.init(); time += W
+    const marker = kind.includes('secret') || kind === 'partial' ? 'secret=endpoint-private-marker' : kind.includes('feedback') ? '[Amp Guard feedback test] endpoint-private-marker' : kind.includes('grounding') ? 'Amp Guard grounding (reported): endpoint-private-marker' : 'Acknowledged.'
+    const excluded = (kind.startsWith('late-') ? 'safe-prefix '.repeat(150) : '') + marker
+    // Feedback-origin turns intentionally require an existing outbox origin; do not bypass that gate.
+    const availablePrompt = kind === 'partial' || kind.includes('feedback')
+    const prompt = availablePrompt ? 'Keep execution held.' : kind === 'absent' ? '' : excluded
+    const messages: ThreadMessage[] = [
+      { role: 'user', id: 'excluded', content: [{ type: 'text', text: 'Hidden same-ID prompt endpoint-private-marker' }] },
+      { role: 'assistant', id: 'older', content: [{ type: 'text', text: 'Earlier local checks passed, not whole-effort completion.' }] },
+      ...(kind === 'absent' ? [] : [{ role: 'assistant' as const, id: 'excluded-final', content: [{ type: 'text' as const, text: excluded }, ...(kind === 'partial' ? [{ type: 'text' as const, text: 'Safe final context.' }] : [])] }]),
+    ]
+    // For absence, there is no assistant message at all, rather than a different older final.
+    if (kind === 'absent') messages.splice(1)
+    await h.start(I, 'excluded', prompt)
+    await h.end(I, 'excluded', { message: prompt, messages })
+    const state = h.decisions[0].state
+    expect(state.context.initiatingPrompt.state).toBe(availablePrompt ? 'available' : kind === 'absent' ? 'unavailable' : 'excluded')
+    expect(state.context.finalAssistant.state).toBe(kind === 'partial' ? 'available' : kind === 'absent' ? 'unavailable' : 'excluded')
+    expect(state.context.finalAssistant.filtered).toBe(kind !== 'absent')
+    expect(state.evidence.filter((m: any) => m.id === 'excluded' || m.id === 'excluded-final')).toEqual([
+      ...(availablePrompt ? [{ id: 'excluded', role: 'user', text: prompt }] : []),
+      ...(kind === 'partial' ? [{ id: 'excluded-final', role: 'assistant', text: 'Safe final context.' }] : []),
+    ])
+    expect(JSON.stringify(state)).not.toContain('endpoint-private-marker')
+    expect(JSON.stringify(await h.status())).not.toMatch(/Safe final context|endpoint-private-marker/)
+  }
+})
+
+test('approval, cancellation and assigned-review waits remain attributed context, not automatic continuations', async () => {
+  for (const [prompt, report] of [
+    ['Do not publish until I approve.', 'Local work is complete; publication awaits owner approval.'],
+    ['Cancel execution. Preserve the current evidence.', 'Execution is cancelled; evidence preserved without replay.'],
+    ['The architecture reviewer is assigned; wait for their disposition.', 'The assigned review is in flight; execution remains held.'],
+  ]) {
+    const h = await host(); await h.init(); time += W
+    await h.start(C, 'legitimate-wait', prompt)
+    expect(await h.end(C, 'legitimate-wait', { message: prompt, messages: [
+      { role: 'user', id: 'legitimate-wait', content: [{ type: 'text', text: prompt }] },
+      { role: 'assistant', id: 'wait-report', content: [{ type: 'text', text: report }] },
+    ] })).toBeUndefined()
+    const request = h.decisions[0]
+    expect(request.state.evidence.map((m: any) => m.text)).toEqual([prompt, report])
+    expect(request.state.context.initiatingPrompt.source).toBe('agent.end.message')
+    expect((await h.status()).outbox).toEqual([])
+    expect((await h.status()).budget.available).toBe(2)
+    expect(h.appends).toEqual([]); expect(h.generations).toEqual([])
+  }
+  // Predetermined negatives prove only context/no-effect mechanics, not semantic wait detection.
+})
+
+test('prose count limits follow eligibility and retain chronological current and historical references', async () => {
+  const h = await host(); await h.init(); time += W
+  const previous: ThreadMessage[] = Array.from({ length: 14 }, (_, n) => ({ role: n % 2 ? 'assistant' : 'user', id: `prior-${n}`, content: [{ type: 'text', text: `Prior method ${n}` }] }))
+  const current: ThreadMessage[] = [
+    { role: 'user', id: 'count', content: [{ type: 'text', text: 'Not the unaugmented event prompt.' }] },
+    ...Array.from({ length: 13 }, (_, n): ThreadMessage => ({ role: n % 2 ? 'assistant' : 'user', id: `extra-${n}`, content: [{ type: 'text', text: `Current progress ${n}` }] })),
+    ...Array.from({ length: 15 }, (_, n): ThreadMessage => ({ role: 'assistant', id: `excluded-${n}`, content: [{ type: 'text', text: 'Acknowledged.' }] })),
+    { role: 'assistant', id: 'count-final', content: [{ type: 'text', text: 'Final bounded report.' }] },
+  ]
+  // Native history reads still return at most20raw messages. The initiating boundary is present here.
+  h.messages[I] = [...previous, current[0]]
+  await h.start(I, 'count', 'Current event prompt.')
+  await h.end(I, 'count', { message: 'Current event prompt.', messages: current })
+  const state = h.decisions[0].state
+  expect(state.evidence.map((m: any) => m.id)).toEqual(['count', ...Array.from({ length: 10 }, (_, n) => `extra-${n + 3}`), 'count-final'])
+  expect(state.evidence.slice(1, -1).map((m: any) => m.role)).toEqual(['assistant', 'user', 'assistant', 'user', 'assistant', 'user', 'assistant', 'user', 'assistant', 'user'])
+  expect(state.context.additionalProse).toEqual({ truncated: true, filtered: true })
+  expect(state.previousEvidence.messages.map((m: any) => m.id)).toEqual(Array.from({ length: 12 }, (_, n) => `prior-${n + 2}`))
+  expect(state.previousEvidence).toMatchObject({ state: 'bounded_window', truncated: true, filtered: false })
+})
+
+test('old manifests without context and new evidence-only context hashes survive restart without replay or prose persistence', async () => {
+  for (const legacy of [false, true]) {
+    const h = await host(); await h.init(); time += W
+    h.setDecide(async () => answer('unsupported_completion'))
+    await h.start(I, 'context-manifest', 'unique-initiating-context-marker')
+    await h.end(I, 'context-manifest', { message: 'unique-initiating-context-marker' })
+    const before = await h.status(), root = before.audits.find((a: any) => a.details.stage === 'triage')
+    expect(root.details.manifest.entries.at(-1)).toMatchObject({ path: 'context', kind: 'evidence' })
+    expect(Object.keys(root.details.manifest.entries.at(-1)).sort()).toEqual(['hash', 'id', 'kind', 'path'])
+    const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+    if (legacy) {
+      // Recreate the previous optional-field-free manifest shape, keeping original IDs/charges/results.
+      root.details.manifest.entries.pop()
+      db.query('UPDATE audits SET details=? WHERE key=?').run(JSON.stringify(root.details), root.key)
+    }
+    const tables = ['efforts', 'members', 'accounting', 'turns', 'observations', 'audits', 'outbox']
+    const saved = tables.map(t => db.query(`SELECT * FROM ${t}`).all())
+    expect(JSON.stringify(saved)).not.toContain('unique-initiating-context-marker')
+    const reopened = await host(h.dir)
+    expect((await reopened.status()).audits.find((a: any) => a.key === root.key).details.manifest).toEqual(root.details.manifest)
+    expect(await reopened.turn(I, 'context-manifest')).toBeUndefined()
+    expect(reopened.decisions).toEqual([]); expect(reopened.generations).toEqual([]); expect(reopened.appends).toEqual([])
+    expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all())).toEqual(saved)
   }
 })

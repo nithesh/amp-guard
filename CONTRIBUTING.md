@@ -9,7 +9,20 @@ Requires Bun 1.3.13. There is no Node/npm or system-install requirement. On the 
 - `bun install --frozen-lockfile` installs pinned development-only TypeScript/Bun types; the plugin has no third-party runtime dependencies.
 - `bun test` runs deterministic public checkpoint/hook tests with temporary real SQLite and a fake native API. No inference, worker launch, activation or external message is performed.
 - Before saving local evidence, ensure `/.amp/in/` is in the repository-local exclude file reported by `git rev-parse --git-path info/exclude`, preserving existing rules. Create `.amp/in/` if needed. Save the installed contract with `amp plugins show-docs > .amp/in/plugin-api.d.ts`, then run `bun run typecheck`. The checker handles the Markdown preamble and prints the contract digest; it does not substitute current web documentation for the installed contract.
-- `amp plugins exec ./amp-guard session.start --data '{"thread":{"id":"T-00000000-0000-0000-0000-000000000099"}}'` checks inactive registration/unbound event handling without a model. It is not an installed-thread lifecycle/Jev qualification.
+- The inactive registration/unbound-event smoke check below runs without a model. Use a disposable native cache even for an unbound thread: `amp plugins exec` otherwise uses the regular plugin cache and can migrate retained state. It is not installed-thread lifecycle/Jev qualification.
+
+```sh
+(
+  set -eu
+  cache="$(mktemp -d)"
+  trap 'rm -rf "$cache"' EXIT
+  XDG_CACHE_HOME="$cache" amp plugins exec ./amp-guard session.start \
+    --data '{"thread":{"id":"T-00000000-0000-0000-0000-000000000099"}}'
+  test -f "$cache/amp/plugin-cache/amp-guard/amp-guard.sqlite"
+)
+```
+
+This cache location and override are verified on the pinned Workbook Linux CLI. Keep the override on every smoke invocation; a changed client/platform needs isolation checked before using retained state. Temporary state is removed after the check; the ordinary retained cache is not reset, downgraded or used as a test fixture.
 
 Local tests, inactive CLI checks, installed-host/model qualification, activation and publication are distinct delivery states. Do not infer behavioral qualification from passing deterministic tests.
 
