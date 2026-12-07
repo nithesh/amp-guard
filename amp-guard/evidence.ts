@@ -2,6 +2,7 @@ import type { AgentEndEvent, ThreadMessage } from '@ampcode/plugin'
 
 export const FEEDBACK = '[Amp Guard feedback '
 export const RECOVERY = '[Amp Guard recovery '
+export const COORDINATION_ADVICE = 'Inspect the referenced turn and current role responsibilities. Restore direct implementer–reviewer exchanges where relaying is unnecessary, reassess redundant launches, and reconcile ownership and the owner-facing home through the coordinating skill’s transition/closure procedure. Preserve required reviews and legitimate separate roles; this advice does not authorize merging contracts, reassigning roles or archiving threads.'
 export const isNotice = (value: string) => value.includes(FEEDBACK) || value.includes(RECOVERY)
 // Best effort, intentionally omits an entire block rather than retaining a redacted copy.
 export function sensitive(value: string): boolean {

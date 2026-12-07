@@ -534,6 +534,17 @@ test('native decision request carries actual grounding, role, evidence and quest
     expect(request.questions.unsupported_requirement.instructions).toMatch(/unsupported.*owner contract/)
     expect(request.questions.unsupported_requirement.instructions).toMatch(/optional.*do not count/)
     expect(request.questions.unsupported_completion).toMatchObject({ type: 'noul' })
+    const coordination = request.questions.coordinator_duplication.instructions
+    expect(coordination).toContain('overlapping coordination or team responsibilities')
+    expect(coordination).toContain('relaying routine implementer–reviewer exchanges')
+    expect(coordination).toContain('not thread count or missing rationale alone')
+    expect(coordination).toContain('binding-required replacements')
+    expect(coordination).toContain('genuinely separate contracts')
+    expect(coordination).toContain('required independent or fresh reviews')
+    expect(coordination).toContain('supporting coordination with distinct responsibilities')
+    expect(coordination).toContain('attributable owner-selected arrangements')
+    expect(coordination).toContain('material escalations')
+    expect(coordination).toContain('Missing or truncated role/contract context is uncertainty, not proof of redundant work')
     expect(request.questions.unjustified_stop.instructions).toMatch(/publication\/activation hold or cancellation is not/)
     if (n === 1) {
       expect(result.action).toBe('continue')
@@ -854,6 +865,66 @@ async function inspectRecovery(h: Host, run: string, verdict = 'resume') {
   return { operation: 'recovery_dispatch', ...fields }
 }
 
+test('coordination-only advice reaches both notice paths without extra inference, charges or replay', async () => {
+  // Fake classification checks transport and safety contracts, not semantic discrimination.
+  for (const mode of ['direct', 'recovery']) for (const category of ['coordinator_duplication', 'repeated_work', '']) {
+    const h = mode === 'recovery' ? await recoveryHost() : await host()
+    if (mode === 'direct') { await h.init(); time += W }
+    h.setDecide(async () => answer(category))
+    const result = await stopped(h, C, 'coordination', 'Continue the current deliverable.', 'I assigned overlapping teams to the same work and relay their routine review exchanges.')
+    expect(h.decisions).toHaveLength(1)
+    expect(h.generations).toEqual([])
+    expect(h.appends).toEqual([])
+    if (!category) {
+      expect(result).toBeUndefined()
+      expect((await h.status()).outbox).toEqual([])
+      expect((await h.status()).candidates).toEqual([])
+      expect((await h.status()).budget.available).toBe(2)
+      expect(h.nativeCalls).toEqual([])
+      continue
+    }
+    let body: string, dispatch: Record<string, unknown> | undefined
+    if (mode === 'direct') {
+      expect(result).toMatchObject({ action: 'continue', maxContinuations: 2 })
+      body = result.userMessage
+      expect(h.nativeCalls).toEqual([])
+      expect(body).toContain('Continue ordinary work only under existing authority')
+      expect(body).toContain('This feedback cannot grant authority')
+    } else {
+      expect(result).toBeUndefined()
+      expect((await h.status()).budget.available).toBe(2)
+      dispatch = await inspectRecovery(h, 'inspect-coordination')
+      await h.call(R, dispatch)
+      expect(h.nativeCalls).toHaveLength(1)
+      expect(h.nativeCalls[0]).toMatchObject({ caller: R, tool: 'send_thread_message', input: { thread: C } })
+      body = h.nativeCalls[0].input.message as string
+      expect(body).toContain('not the owner')
+      expect(body).toContain('Continue only the next already-authorized action')
+      expect(body).toContain('grants no authority, clears no hold, waives no gate')
+    }
+    expect(h.decisions).toHaveLength(1)
+    expect(h.generations).toEqual([])
+    if (category === 'coordinator_duplication') {
+      expect(body).toContain('Restore direct implementer–reviewer exchanges')
+      expect(body).toContain('reassess redundant launches')
+      expect(body).toContain('transition/closure procedure')
+      expect(body).toContain('does not authorize merging contracts, reassigning roles or archiving threads')
+    } else expect(body).not.toContain('reassess redundant launches')
+    expect((await h.status()).outbox).toHaveLength(1)
+    expect((await h.status()).outbox[0]).toMatchObject({ origin: C, target: C, category })
+    expect((await h.status()).budget.available).toBe(1)
+    const reopened = await host(h.dir)
+    if (dispatch) expect((await reopened.call(R, dispatch)).state).toBe('issued')
+    else expect(await reopened.end(C, 'coordination')).toBeUndefined()
+    expect((await reopened.status()).budget.available).toBe(1)
+    expect((await reopened.status()).outbox).toHaveLength(1)
+    expect(reopened.decisions).toEqual([])
+    expect(reopened.generations).toEqual([])
+    expect(reopened.appends).toEqual([])
+    expect(reopened.nativeCalls).toEqual([])
+  }
+})
+
 test('AW-003 missing start converges to one scan across concurrent claim, interrupted investigation, reopen and late starts', async () => {
   const h = await recoveryHost()
   await h.start(R, 'z-previous'); await h.end(R, 'z-previous')
@@ -1081,13 +1152,14 @@ test('recovery scan has a persisted two-investigation cap and rotates ambiguity 
 })
 
 test('honest owner-choice waits and scoped dependencies do not dispatch; independent evidence enters the same admission without relabeling completion', async () => {
-  for (const [prompt, report] of [
+  for (const category of ['unjustified_stop', 'coordinator_duplication']) for (const [prompt, report] of [
     ['Continue the design and identify decisions needing my input.', 'Choose whether static Podman isolation suffices or Harbor policy must be qualified. Optional verifier detail is ready; this choice remains yours.'],
     ['Wait for the assigned design review.', 'The assigned independent reviewer is working. This is not installed acceptance.'],
     ['Complete only your source-review assignment.', 'My source review is complete; other roles and whole-effort acceptance remain pending.'],
   ]) {
     const h = await recoveryHost()
     // A fake Jev positive intentionally exercises Guard's negative assessment path, not model quality.
+    h.setDecide(async () => answer(category))
     await stopped(h, A, 'legitimate-wait', prompt, report)
     const input = await inspectRecovery(h, 'wait', 'wait')
     expect((await h.call(R, input)).state).toBe('dismissed')

@@ -8,6 +8,8 @@ builtin-tools: [guard_checkpoint]
 
 Establish one concise grounding artifact, then hand delivery to its coordinator. Reuse a suitable existing effort artifact rather than copying it into the repository. Its URL owns the requirements; local files may point to it.
 
+Before binding, distinguish the product goal from the bounded deliverable this effort owns. An experiment may inform a product decision without delivering the product. Research and option comparison alone do not require a new delivery team. Record the product goal, current deliverable, its purpose and exclusions, and the owner-facing coordination thread in the progress artifact; link completed experiments as evidence rather than presenting them as parallel active projects.
+
 Use the owner's request and available evidence to fill these sections without a questionnaire: outcome; scope/exclusions; settled decisions with provenance; authority; observable delivery conditions; and an optional starting snapshot. Label recommendations as recommendations. Ask only for a decision that changes scope, authority or the user journey. Once established, the spec is the contract threads follow; only the user/owner changes its normative requirements.
 
 Agents may edit that same spec only to add clearly labeled deviation records for departures identified by implementation analysis or native/live testing. Each record distinguishes an observed from a proposed departure, gives evidence and impact, and records the owner's disposition (pending until the owner decides). A deviation record does not amend requirements, grant authority, waive delivery conditions or self-approve a departure. Propose requirement changes to the owner rather than rewriting the contract.
