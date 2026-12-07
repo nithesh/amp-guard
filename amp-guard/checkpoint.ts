@@ -1,7 +1,8 @@
 import { type Contract, type Effort, type Hold, type Identity, type Role, Store, digest, missing, sameIdentity } from './state'
 import { sensitive } from './evidence'
+import { randomUUID } from 'node:crypto'
 
-const roles: Role[] = ['implementation', 'architecture', 'security']
+const roles: Role[] = ['implementation', 'architecture', 'security', 'recovery']
 const threadPattern = /^T-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 export function text(value: unknown, field: string, max = 2000): string {
   if (typeof value !== 'string' || !value.trim() || value.length > max) throw new Error(`${field} must be nonempty text of at most ${max} characters`)
@@ -74,6 +75,7 @@ export function checkpoint(store: Store, caller: string, raw: Record<string, unk
     if (!membership) throw new Error('Unbound thread: load amp-guard:starting-efforts or ask the bound coordinator to assign this thread')
     const e = store.get(membership.spec)!
     const role = membership.role
+    if (role === 'recovery' && op !== 'status') throw new Error('Recovery role may only observe and use recovery checkpoints; no project mutation authority')
     const coordinator = () => { if (caller !== e.coordinator) throw new Error('Only the bound coordinator may perform this operation') }
     const worker = () => { if (role !== 'implementation' && role !== 'coordinator') throw new Error('Only implementation or coordinator may report progress') }
     switch (op) {
@@ -89,12 +91,20 @@ export function checkpoint(store: Store, caller: string, raw: Record<string, unk
       case 'assign': {
         coordinator(); exact(raw, ['operation', 'thread', 'role'])
         const thread = text(raw.thread, 'thread', 50)
-        if (!threadPattern.test(thread) || !roles.includes(raw.role as Role)) throw new Error('Assign a valid thread ID and implementation/architecture/security role')
+        if (!threadPattern.test(thread) || !roles.includes(raw.role as Role)) throw new Error('Assign a valid thread ID and implementation/architecture/security/recovery role')
         const old = store.member(thread)
         if (old && (old.spec !== e.spec || old.role !== raw.role)) throw new Error('Thread already has a different assignment; preserve active ownership and use a successor thread')
         const sameRole = store.db.query('SELECT thread FROM members WHERE spec=? AND role=?').get(e.spec, raw.role as string) as { thread: string } | null
         if (sameRole && sameRole.thread !== thread) throw new Error('Role already assigned; explicit successor handoff is required')
         store.db.query('INSERT OR IGNORE INTO members VALUES (?,?,?)').run(thread, e.spec, raw.role as string)
+        break
+      }
+      case 'recovery_config': {
+        coordinator(); exact(raw, ['operation', 'mode'])
+        if (!['direct', 'recovery', 'disabled'].includes(raw.mode as string)) throw new Error('Invalid recovery mode')
+        const thread = raw.mode === 'recovery' ? (store.db.query("SELECT thread FROM members WHERE spec=? AND role='recovery'").get(e.spec) as { thread: string } | null)?.thread : undefined
+        if (raw.mode === 'recovery' && !thread) throw new Error('Assign one recovery thread before selecting recovery mode')
+        if ((e.recovery?.mode ?? 'direct') !== raw.mode || e.recovery?.thread !== thread) e.recovery = { mode: raw.mode as 'direct' | 'recovery' | 'disabled', epoch: randomUUID(), ...(thread ? { thread } : {}) }
         break
       }
       case 'handoff': {
@@ -108,6 +118,7 @@ export function checkpoint(store: Store, caller: string, raw: Record<string, unk
         store.db.query('DELETE FROM members WHERE thread=?').run(from)
         store.db.query('INSERT INTO members VALUES (?,?,?)').run(to, e.spec, owner.role)
         if (owner.role === 'coordinator') e.coordinator = to
+        if (owner.role === 'recovery' && e.recovery?.mode === 'recovery') e.recovery = { mode: 'recovery', thread: to, epoch: randomUUID() }
         e.handoffs = [...(e.handoffs ?? []), { from, to, role: owner.role, evidence }].slice(-100)
         break
       }

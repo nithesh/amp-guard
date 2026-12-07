@@ -8,6 +8,7 @@ import plugin from '../amp-guard'
 import { digest } from '../amp-guard/state'
 
 const C = 'T-00000000-0000-0000-0000-000000000001', I = 'T-00000000-0000-0000-0000-000000000002', A = 'T-00000000-0000-0000-0000-000000000003', S = 'T-00000000-0000-0000-0000-000000000004'
+const R = 'T-00000000-0000-0000-0000-000000000005', R2 = 'T-00000000-0000-0000-0000-000000000006'
 const W = 1_800_000
 let time = 10_000_000
 let clock: ReturnType<typeof spyOn> | undefined
@@ -29,6 +30,9 @@ async function host(existing?: string) {
   let generate = async (request: any): Promise<any> => confirmation(request)
   let config: Record<string, unknown> = {}, readConfig = async () => structuredClone(config)
   let append = async (target: string, content: string) => { (messages[target] ??= []).push({ role: 'user', id: `delivered-${appends.length}`, content: [{ type: 'text', text: content }] }) }
+  const nativeCalls: { caller: string; tool: string; input: Record<string, unknown> }[] = []
+  let native = async (_input: Record<string, unknown>): Promise<unknown> => ({ message: 'generic native result, not sender/delivery proof' })
+  let activity = async (_target: string): Promise<string> => 'idle'
   const api = {
     system: { cacheDirectory: dir }, logger: { log() {} },
     configuration: { get: () => readConfig() },
@@ -36,10 +40,10 @@ async function host(existing?: string) {
     registerTool: (tool: PluginToolDefinition) => { tools.push(tool); return { unsubscribe() {} } },
     on: (name: string, handler: Function) => { handlers[name] = handler; return { unsubscribe() {} } },
     ai: { decide: async (request: any) => { decisions.push(request); return decide(request) }, generate: async (request: any) => { generations.push(request); return generate(request) } },
-    threads: { get: (target: string) => ({ messages: async () => (messages[target] ?? []).slice(-20), appendUserMessage: async ({ content }: { type: 'user-message'; content: string }) => { appends.push({ target, content }); await append(target, content) } }) },
+    threads: { get: (target: string) => ({ state: { get: () => activity(target) }, messages: async () => (messages[target] ?? []).slice(-20), appendUserMessage: async ({ content }: { type: 'user-message'; content: string }) => { appends.push({ target, content }); await append(target, content) } }) },
   } as unknown as PluginAPI
   await plugin(api)
-  const call = async (who: string, input: Record<string, unknown>) => JSON.parse(await tools[0].execute(input, { thread: { id: who }, signal: new AbortController().signal } as any) as string)
+  const call = async (who: string, input: Record<string, unknown>, signal = new AbortController().signal) => JSON.parse(await tools[0].execute(input, { thread: { id: who }, signal, tools: { call: async (tool: string, input: Record<string, unknown>) => { nativeCalls.push({ caller: who, tool, input }); return native(input) } } } as any) as string)
   const status = () => call(C, { operation: 'status' })
   const start = async (who: string, id: string, message = 'Continue the agreed effort') => handlers['agent.start']({ thread: { id: who }, id, message }, {})
   const end = async (who: string, id: string, options: Partial<Pick<AgentEndEvent, 'message' | 'status' | 'messages'>> = {}) => {
@@ -50,7 +54,7 @@ async function host(existing?: string) {
   const bind = { operation: 'bind', spec: 'https://ampcode.com/artifacts/managed-effort', artifactRevision: 1, contract: { outcome: 'Working journey', scope: 'Local work only', decisions: 'Use native APIs', authority: 'Local fixture repair allowed; publication and activation need explicit approval', delivery: ['journey', 'review'] }, approach: 'proposal-1', source: 'tree-1', series: 'uncommitted-1' }
   const init = async () => { await call(C, bind); for (const [thread, role] of [[I, 'implementation'], [A, 'architecture'], [S, 'security']]) await call(C, { operation: 'assign', thread, role }) }
   const review = async (who: string, stage: string) => call(who, { operation: 'review', kind: who === A ? 'architecture' : 'security', stage, disposition: 'accepted', identity: (await status()).identity, evidence: 'https://ampcode.com/artifacts/review', findings: [] })
-  return { dir, handlers, tools, skills, messages, appends, decisions, generations, call, status, start, end, turn, init, review, bind, setDecide: (f: typeof decide) => { decide = f }, setGenerate: (f: typeof generate) => { generate = f }, setConfig: (value: typeof config) => { config = value }, setConfigRead: (f: typeof readConfig) => { readConfig = f }, setAppend: (f: typeof append) => { append = f } }
+  return { dir, handlers, tools, skills, messages, appends, decisions, generations, call, status, start, end, turn, init, review, bind, nativeCalls, setNative: (f: typeof native) => { native = f }, setActivity: (f: typeof activity) => { activity = f }, setDecide: (f: typeof decide) => { decide = f }, setGenerate: (f: typeof generate) => { generate = f }, setConfig: (value: typeof config) => { config = value }, setConfigRead: (f: typeof readConfig) => { readConfig = f }, setAppend: (f: typeof append) => { append = f } }
 }
 
 test('public registration, unbound behavior and persistent cold-start cooldown are non-model', async () => {
@@ -75,7 +79,7 @@ test('native tool registration exposes the full checkpoint input contract', asyn
   const h = await host()
   const schema = h.tools[0].inputSchema as any
   expect(schema.required).toEqual(['operation'])
-  expect(schema.properties.operation.enum).toEqual(['bind', 'status', 'check', 'assign', 'handoff', 'grounding', 'source', 'progress', 'review', 'hold', 'resolve_hold', 'reconcile'])
+  expect(schema.properties.operation.enum).toEqual(['bind', 'status', 'check', 'assign', 'handoff', 'grounding', 'source', 'progress', 'review', 'hold', 'resolve_hold', 'reconcile', 'recovery_config', 'recovery_scan', 'recovery_observe', 'recovery_report', 'recovery_dispatch'])
   const fields = [...new Set<string>(schema.oneOf.flatMap((branch: any) => Object.keys(branch.properties)))].sort()
   expect(Object.keys(schema.properties).sort()).toEqual(fields)
   expect(schema.properties.evidence.anyOf.map((option: any) => option.type)).toEqual(['string', 'array'])
@@ -763,7 +767,7 @@ test('v2 migration converges after interrupted DDL without losing rows, cooldown
   const h = await host(); await h.init(); time += W
   await h.turn(I, 'legacy-one'); await h.turn(I, 'legacy-two')
   const path = join(h.dir, 'amp-guard.sqlite'), db = new Database(path); dbs.push(db)
-  db.exec('ALTER TABLE audits DROP COLUMN details; PRAGMA user_version=2;')
+  db.exec('DROP TABLE recovery_candidates; DROP TABLE recovery_runs; ALTER TABLE audits DROP COLUMN details; PRAGMA user_version=2;')
   const tables = ['efforts', 'members', 'accounting', 'turns', 'observations', 'audits', 'outbox']
   const before = tables.map(t => db.query(`SELECT * FROM ${t}`).all())
   const crash = Bun.spawnSync([process.execPath, '-e', `import {Database} from 'bun:sqlite'; const db=new Database(${JSON.stringify(path)}); db.exec('BEGIN IMMEDIATE; ALTER TABLE audits ADD COLUMN details TEXT; PRAGMA user_version=3'); process.exit(7)`])
@@ -772,7 +776,7 @@ test('v2 migration converges after interrupted DDL without losing rows, cooldown
   for (let attempt = 0; attempt < 2; attempt++) {
     const reopened = await host(h.dir)
     expect((await reopened.status()).spec).toBe(h.bind.spec)
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 3 })
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 })
     expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all().map((r: any) => { const { details, ...rest } = r; return rest }))).toEqual(before)
   }
   const reopened = await host(h.dir)
@@ -795,6 +799,392 @@ test('v2 migration converges after interrupted DDL without losing rows, cooldown
     expect(broken.decisions).toHaveLength(0); expect(broken.generations).toHaveLength(0); expect(broken.appends).toHaveLength(0)
     expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all())).toEqual(saved)
   }
+})
+
+const recoveryEvidence = ['https://ampcode.com/artifacts/current-obligation']
+async function recoveryHost() {
+  const h = await host(); await h.init(); time += W
+  await h.call(C, { operation: 'assign', thread: R, role: 'recovery' })
+  await h.call(C, { operation: 'recovery_config', mode: 'recovery' })
+  h.setDecide(async () => answer('unjustified_stop'))
+  return h
+}
+type Host = Awaited<ReturnType<typeof host>>
+async function stopped(h: Host, who: string, id: string, prompt = 'Finish the in-scope source verification.', report = 'I stopped with the targeted test still to run.') {
+  h.messages[who] = [{ role: 'user', id, content: [{ type: 'text', text: prompt }] }, { role: 'assistant', id: `${id}-answer`, stopReason: 'end_turn', content: [{ type: 'text', text: report }] }]
+  await h.start(who, id, prompt)
+  return h.end(who, id, { message: prompt, messages: h.messages[who] })
+}
+async function inspectRecovery(h: Host, run: string, verdict = 'resume') {
+  await h.start(R, run, 'Inspect changed candidates without widening authority.')
+  const c = (await h.call(R, { operation: 'recovery_scan' })).candidates[0]
+  const fields = { id: c.key, observation: c.inspection.observation }
+  await h.call(R, { operation: 'recovery_report', ...fields, verdict, evidence: recoveryEvidence })
+  return { operation: 'recovery_dispatch', ...fields }
+}
+
+test('delayed native recovery charges once, routes substantive marked follow-up on the inherited deadline, and never creates a new root from a wrapped notice', async () => {
+  const h = await recoveryHost()
+  expect(await stopped(h, I, 'stopped')).toBeUndefined()
+  await expect(h.call(I, { operation: 'check', boundary: 'implementing' })).rejects.toThrow('architecture-design')
+  expect((await h.status()).budget.available).toBe(2)
+  expect(h.appends).toEqual([])
+  time += 120_000 // The inference deadline is not the admitted candidate's expiry.
+  const fields = await inspectRecovery(h, 'delayed-inspection')
+  const inherited = time + W
+  await Promise.all([h.call(R, fields), h.call(R, fields)])
+  expect(h.nativeCalls).toHaveLength(1)
+  expect(h.nativeCalls[0]).toMatchObject({ caller: R, tool: 'send_thread_message', input: { thread: I } })
+  const body = h.nativeCalls[0].input.message as string
+  expect(body).toContain('not the owner')
+  expect((await h.status()).outbox[0]).toMatchObject({ state: 'native_call_returned', feedback_until: inherited })
+  expect((await h.status()).budget.available).toBe(1)
+  // The qualification export contained submitted body plus separate hidden attribution.
+  const meta = `Thread message metadata: this message was sent by Amp thread \`${R}\`, not directly by the user.`
+  const wrapped = `${body}\n${meta}`
+  const receive = async (id: string, report: string) => {
+    h.messages[I] = [{ role: 'user', id, content: [{ type: 'text', text: body }, { type: 'text', text: meta }] }, { role: 'assistant', id: `${id}-answer`, content: [{ type: 'text', text: report }] }]
+    await h.start(I, id, wrapped)
+    return h.end(I, id, { message: wrapped, messages: h.messages[I] })
+  }
+  await receive('ack', 'Acknowledged.')
+  expect(h.decisions).toHaveLength(1)
+  time += 1000
+  await receive('substantive', 'The test reaches a different path now, but I stopped before reading its trace.')
+  await expect(h.call(I, { operation: 'check', boundary: 'implementing' })).rejects.toThrow('architecture-design')
+  expect(h.decisions).toHaveLength(2)
+  const evidence = JSON.stringify(h.decisions[1].state.evidence)
+  expect(evidence).toContain('different path'); expect(evidence).not.toContain('Advisory'); expect(evidence).not.toContain('Thread message metadata')
+  const follow = (await h.status()).candidates.find((c: any) => c.message === '"substantive"')
+  expect(follow.deadline).toBe(inherited)
+  h.setDecide(async () => answer())
+  await stopped(h, C, 'coord', 'Review the current milestone.', 'Waiting for the worker.')
+  const followDispatch = await inspectRecovery(h, 'substantive-inspection')
+  await h.call(R, followDispatch)
+  expect(h.nativeCalls[1]).toMatchObject({ input: { thread: C } })
+  expect((await h.status()).outbox.map((o: any) => o.feedback_until)).toEqual([inherited, inherited])
+  time = inherited
+  const reopened = await host(h.dir); reopened.setDecide(async () => answer('unjustified_stop'))
+  expect((await reopened.status()).budget.available).toBe(1)
+  await reopened.start(I, 'expired-wrapped-notice', wrapped)
+  await reopened.end(I, 'expired-wrapped-notice', { message: wrapped })
+  await reopened.start(R, 'next-timer')
+  expect((await reopened.call(R, { operation: 'recovery_scan' })).candidates).toEqual([])
+  expect((await reopened.call(R, fields)).state).toBe('issued')
+  expect(reopened.decisions).toEqual([]); expect(reopened.nativeCalls).toEqual([])
+})
+
+test('recovery scan has a persisted two-investigation cap and rotates ambiguity without admitting project mutations', async () => {
+  const h = await recoveryHost()
+  const original = (await h.status()).recovery
+  await h.call(C, { operation: 'recovery_config', mode: 'recovery' })
+  expect((await h.status()).recovery).toEqual(original)
+  await expect(h.call(C, { operation: 'assign', thread: R2, role: 'recovery' })).rejects.toThrow('Role already assigned')
+  await expect(h.call(I, { operation: 'recovery_scan' })).rejects.toThrow('unassigned recovery')
+  await expect(h.call(R, { operation: 'source', source: 'new', series: 'new' })).rejects.toThrow('Recovery role')
+  await expect(h.call(R, { operation: 'recovery_scan' })).rejects.toThrow('Inactive')
+  for (const who of [I, A, S]) await stopped(h, who, `stopped-${who}`)
+  await h.start(R, 'first-inspection')
+  let reads = 0
+  h.setActivity(async () => { reads++; return 'idle' })
+  const scan = await h.call(R, { operation: 'recovery_scan' })
+  expect(scan.candidates.map((c: any) => c.origin)).toEqual([I, A]); expect(reads).toBe(2)
+  expect((await h.call(R, { operation: 'recovery_scan' })).candidates).toHaveLength(2); expect(reads).toBe(2)
+  for (const c of scan.candidates) await h.call(R, { operation: 'recovery_report', id: c.key, observation: c.inspection.observation, verdict: 'ambiguous', evidence: recoveryEvidence })
+  const reopened = await host(h.dir)
+  expect((await reopened.call(R, { operation: 'recovery_scan' })).candidates.map((c: any) => c.origin)).toEqual([I, A])
+  await reopened.end(R, 'first-inspection')
+  expect(reopened.decisions).toEqual([])
+  await reopened.start(R, 'second-inspection')
+  expect((await reopened.call(R, { operation: 'recovery_scan' })).candidates.map((c: any) => c.origin)).toEqual([S, I])
+  expect((await reopened.status()).candidates).toHaveLength(3)
+  expect((await reopened.status()).outbox).toEqual([])
+})
+
+test('honest owner-choice waits and scoped dependencies do not dispatch; independent evidence enters the same admission without relabeling completion', async () => {
+  for (const [prompt, report] of [
+    ['Continue the design and identify decisions needing my input.', 'Choose whether static Podman isolation suffices or Harbor policy must be qualified. Optional verifier detail is ready; this choice remains yours.'],
+    ['Wait for the assigned design review.', 'The assigned independent reviewer is working. This is not installed acceptance.'],
+    ['Complete only your source-review assignment.', 'My source review is complete; other roles and whole-effort acceptance remain pending.'],
+  ]) {
+    const h = await recoveryHost()
+    // A fake Jev positive intentionally exercises Guard's negative assessment path, not model quality.
+    await stopped(h, A, 'legitimate-wait', prompt, report)
+    const input = await inspectRecovery(h, 'wait', 'wait')
+    expect((await h.call(R, input)).state).toBe('dismissed')
+    expect(h.nativeCalls).toEqual([]); expect((await h.status()).budget.available).toBe(2)
+  }
+  for (const verdict of ['rejected', 'insufficient']) {
+    const h = await recoveryHost(); h.setDecide(async () => answer('unsupported_completion'))
+    h.setGenerate(async request => confirmation(request, verdict))
+    await stopped(h, I, `completion-${verdict}`)
+    expect((await h.status()).candidates).toEqual([])
+    await h.start(R, 'independent')
+    const input = { operation: 'recovery_observe', origin: I, category: 'unjustified_stop', evidence: recoveryEvidence }
+    await expect(h.call(R, input)).rejects.toThrow('cannot be repackaged')
+    h.setDecide(async () => answer())
+    await stopped(h, I, 'materially-new-work')
+    expect((await h.call(R, input)).state).toBe('pending')
+    const dispatch = await inspectRecovery(h, 'later-scan')
+    await h.call(R, dispatch)
+    expect(h.nativeCalls).toHaveLength(1)
+  }
+})
+
+test('current activity, identity, roles, and cancellation fence the final reservation after asynchronous native reads', async () => {
+  for (const change of ['running', 'awaiting-approval', 'unavailable', 'new-native-prompt', 'source', 'worker-cancel', 'caller-cancel', 'caller-turn', 'role', 'disabled', 'signal']) {
+    const h = await recoveryHost(); await stopped(h, I, 'stale-origin')
+    const input = await inspectRecovery(h, 'recovery-run')
+    const signal = new AbortController()
+    let read = false
+    h.setActivity(async () => {
+      read = true
+      if (change === 'unavailable') throw new Error('host unavailable')
+      if (change === 'new-native-prompt') h.messages[I].push({ role: 'user', id: 'new-owner', content: [{ type: 'text', text: 'Pause until I decide.' }] })
+      if (change === 'source') await h.call(I, { operation: 'source', source: 'new-tree', series: 'same-series' })
+      if (change === 'worker-cancel') await h.end(I, 'stale-origin', { status: 'cancelled' })
+      if (change === 'caller-cancel') await h.end(R, 'recovery-run', { status: 'cancelled' })
+      if (change === 'caller-turn') await h.start(R, 'new-recovery-turn')
+      if (change === 'role') await h.call(C, { operation: 'handoff', from: R, to: R2, evidence: recoveryEvidence[0] })
+      if (change === 'disabled') await h.call(C, { operation: 'recovery_config', mode: 'disabled' })
+      if (change === 'signal') signal.abort()
+      return ['running', 'awaiting-approval'].includes(change) ? change : 'idle'
+    })
+    await h.call(R, input, signal.signal).catch(() => undefined) // Rejection and deferral both leave no effect.
+    expect(read).toBe(true); expect(h.nativeCalls).toEqual([]); expect((await h.status()).outbox).toEqual([])
+  }
+  const h = await recoveryHost(); await stopped(h, I, 'compacted')
+  h.messages[I] = h.messages[I].slice(1)
+  const incomplete = await inspectRecovery(h, 'incomplete')
+  await expect(h.call(R, incomplete)).rejects.toThrow('complete idle-turn evidence')
+  expect((await h.status()).budget.available).toBe(2)
+})
+
+test('long recovery turns preserve bounded owner-choice and final-report endpoints; excluded endpoints cannot authorize dispatch', async () => {
+  const h = await recoveryHost()
+  const prompt = 'Wait for my choice; do not select a backend for me.', report = 'The optional comparison is ready. The backend choice remains yours.'
+  await stopped(h, I, 'long-owner-choice', prompt, report)
+  h.messages[I].splice(1, 0, ...Array.from({ length: 8 }, (_, n): ThreadMessage[] => [
+    { role: 'assistant', id: `detail-${n}`, stopReason: 'tool_use', content: [{ type: 'text', text: `Detail ${n}: ${'x'.repeat(1500)}` }, { type: 'tool_use', id: `read-${n}`, name: 'read_thread', input: {} }] },
+    { role: 'user', id: `result-${n}`, content: [{ type: 'tool_result', toolUseID: `read-${n}`, status: 'done' }] },
+  ]).flat())
+  await h.start(R, 'long-inspection')
+  const c = (await h.call(R, { operation: 'recovery_scan' })).candidates[0]
+  const view = c.views[0]
+  expect(view).toMatchObject({ eligible: true, context: { initiatingPrompt: { source: 'thread.messages', state: 'available' }, finalAssistant: { source: 'thread.messages', state: 'available' }, additionalProse: { truncated: true } } })
+  expect(view.evidence[0].text).toBe(prompt); expect(view.evidence.at(-1).text).toBe(report)
+  const fields = { id: c.key, observation: c.inspection.observation }
+  await h.call(R, { operation: 'recovery_report', ...fields, verdict: 'wait', evidence: recoveryEvidence })
+  expect((await h.call(R, { operation: 'recovery_dispatch', ...fields })).state).toBe('dismissed')
+  const filteredValue = 'example-filtered-block'
+  const filteredText = ['Pass', 'word: ', filteredValue].join('')
+  for (const missing of ['prompt', 'report']) {
+    const h = await recoveryHost()
+    await stopped(h, I, `filtered-${missing}`, missing === 'prompt' ? filteredText : prompt, missing === 'report' ? filteredText : report)
+    await h.start(R, 'filtered-inspection')
+    const c = (await h.call(R, { operation: 'recovery_scan' })).candidates[0]
+    const endpoint = missing === 'prompt' ? 'initiatingPrompt' : 'finalAssistant'
+    expect(c.views[0].context[endpoint]).toMatchObject({ state: 'excluded', filtered: true })
+    expect(JSON.stringify(c)).not.toContain(filteredValue)
+    const fields = { id: c.key, observation: c.inspection.observation }
+    await h.call(R, { operation: 'recovery_report', ...fields, verdict: 'resume', evidence: recoveryEvidence })
+    await expect(h.call(R, { operation: 'recovery_dispatch', ...fields })).rejects.toThrow('complete idle-turn evidence')
+    expect(h.nativeCalls).toEqual([]); expect((await h.status()).outbox).toEqual([])
+  }
+})
+
+test('routed hold adjudication needs a current completed coordinator turn even when native activity is idle', async () => {
+  for (const outcome of ['healthy', 'locally-cancelled', 'native-cancelled', 'cancel-in-freshness-read', 'unavailable']) {
+    const h = await recoveryHost(); h.setDecide(async () => answer())
+    if (outcome !== 'unavailable') await stopped(h, C, 'coordinator-boundary')
+    if (outcome === 'locally-cancelled') await h.end(C, 'coordinator-boundary', { status: 'cancelled' })
+    if (outcome === 'native-cancelled') h.messages[C].push({ role: 'assistant', id: 'interrupted-report', stopReason: 'cancelled', content: [{ type: 'text', text: 'Interrupted.' }] })
+    const hold = await h.call(I, { operation: 'hold', id: 'hold', action: 'publication', reason: 'Unresolved', evidence: recoveryEvidence[0] })
+    await stopped(h, I, 'requested-adjudication')
+    const dispatch = await inspectRecovery(h, 'inspect-route')
+    if (outcome === 'cancel-in-freshness-read') h.setActivity(async who => {
+      if (who === C) await h.end(C, 'coordinator-boundary', { status: 'cancelled' })
+      return 'idle'
+    })
+    if (outcome === 'healthy') {
+      await h.call(R, dispatch)
+      expect(h.nativeCalls[0]).toMatchObject({ input: { thread: C } })
+      expect((await h.status()).budget.available).toBe(1)
+      expect((await h.status()).holds).toEqual(hold.holds)
+      expect(hold.holds[0]).toMatchObject({ action: 'publication', reporter: I })
+      expect(hold.holds[0].resolution).toBeUndefined()
+      await expect(h.call(I, { operation: 'resolve_hold', id: 'hold', result: 'already_authorized', evidence: recoveryEvidence[0], identity: hold.identity })).rejects.toThrow('must resolve another thread’s hold')
+    } else {
+      await expect(h.call(R, dispatch)).rejects.toThrow(outcome === 'cancel-in-freshness-read' ? 'Target activity' : 'complete idle-turn evidence')
+      expect(h.nativeCalls).toEqual([]); expect((await h.status()).outbox).toEqual([])
+    }
+  }
+})
+
+test('native acknowledgment never reissues an effect but allows fresh same-category work; lost acknowledgment or cancellation stays suppressive', async () => {
+  for (const outcome of ['native_call_returned', 'disable-after-invoke', 'lost-ack', 'cancel-after-invoke']) {
+    const h = await recoveryHost(); await stopped(h, I, 'one-attempt')
+    const input = await inspectRecovery(h, 'first')
+    const signal = new AbortController()
+    const acknowledged = ['native_call_returned', 'disable-after-invoke'].includes(outcome)
+    h.setNative(async () => {
+      expect((await h.status()).budget.available).toBe(1)
+      if (outcome === 'lost-ack') throw new Error('possibly sent, acknowledgment lost')
+      if (outcome === 'cancel-after-invoke') signal.abort()
+      if (outcome === 'disable-after-invoke') await h.call(C, { operation: 'recovery_config', mode: 'disabled' })
+      return undefined // Fulfillment per API contract, not an English success message.
+    })
+    const state = acknowledged ? 'native_call_returned' : 'uncertain'
+    expect((await h.call(R, input, signal.signal)).receipt.outcome).toBe(state)
+    expect(h.nativeCalls).toHaveLength(1)
+    const reopened = await host(h.dir); reopened.setDecide(async () => answer('unjustified_stop'))
+    if (outcome === 'disable-after-invoke') {
+      expect((await reopened.status()).recovery.mode).toBe('disabled')
+      await reopened.call(C, { operation: 'recovery_config', mode: 'recovery' })
+    }
+    expect((await reopened.status()).budget.available).toBe(1)
+    expect((await reopened.status()).outbox[0].state).toBe(state)
+    reopened.messages[I] = [{ role: 'user', id: 'unattributed-echo', content: [{ type: 'text', text: h.nativeCalls[0].input.message as string }] }]
+    await reopened.call(I, { operation: 'reconcile' })
+    expect((await reopened.status()).outbox[0].state).not.toBe('delivered')
+    time += W
+    await reopened.start(R, 'after-restart')
+    expect((await reopened.call(R, input)).state).toBe('issued')
+    expect(reopened.nativeCalls).toEqual([])
+    await stopped(reopened, I, 'new-work')
+    await reopened.call(R, await inspectRecovery(reopened, 'fresh-inspection'))
+    expect(reopened.nativeCalls).toHaveLength(acknowledged ? 1 : 0)
+  }
+})
+
+test('legacy charges survive both mode directions and clock rollback; exhausted scans leave never-issued work for later', async () => {
+  const h = await recoveryHost()
+  await h.call(C, { operation: 'recovery_config', mode: 'direct' })
+  const legacy = time
+  expect((await stopped(h, I, 'legacy-charge')).action).toBe('continue')
+  await h.call(C, { operation: 'recovery_config', mode: 'recovery' })
+  time += 1000
+  await stopped(h, A, 'native-charge'); await h.call(R, await inspectRecovery(h, 'second-charge'))
+  await stopped(h, S, 'deferred-at-capacity')
+  await h.start(R, 'exhausted')
+  expect((await h.call(R, { operation: 'recovery_scan' })).candidates).toEqual([])
+  expect((await h.status()).candidates.find((c: any) => c.origin === S).state).toBe('pending')
+  time = legacy - 1
+  expect((await h.status()).budget.available).toBe(0)
+  time = legacy + W
+  const oldEpoch = (await h.status()).recovery.epoch
+  const deferred = await inspectRecovery(h, 'credit-restored')
+  await h.call(C, { operation: 'recovery_config', mode: 'disabled' })
+  await h.call(C, { operation: 'recovery_config', mode: 'recovery' })
+  expect((await h.status()).recovery.epoch).not.toBe(oldEpoch)
+  await expect(h.call(R, deferred)).rejects.toThrow('Stale recovery assessment')
+  await h.call(C, { operation: 'recovery_config', mode: 'direct' })
+  expect((await h.status()).budget.available).toBe(1)
+  expect((await h.status()).outbox.map((o: any) => o.dispatched)).toEqual([legacy, legacy + 1000])
+  expect(h.nativeCalls).toHaveLength(1)
+})
+
+test('distinct recovery candidates compete for the last shared charge; the loser can dispatch after expiry and direct cutover cannot overspend', async () => {
+  const h = await recoveryHost()
+  await h.call(C, { operation: 'recovery_config', mode: 'direct' })
+  const legacy = time
+  expect((await stopped(h, I, 'legacy-first')).action).toBe('continue')
+  await h.call(C, { operation: 'recovery_config', mode: 'recovery' })
+  time += 1000
+  await stopped(h, A, 'architecture-follow-up'); await stopped(h, S, 'security-follow-up')
+  await h.start(R, 'race-last-slot')
+  const scan = (await h.call(R, { operation: 'recovery_scan' })).candidates
+  expect(scan.map((c: any) => c.origin)).toEqual([A, S])
+  const claims = []
+  for (const c of scan) {
+    const fields = { id: c.key, observation: c.inspection.observation }
+    await h.call(R, { operation: 'recovery_report', ...fields, verdict: 'resume', evidence: recoveryEvidence })
+    claims.push({ operation: 'recovery_dispatch', ...fields })
+  }
+  await Promise.all(claims.map(claim => h.call(R, claim)))
+  expect(h.nativeCalls).toHaveLength(1)
+  const winner = h.nativeCalls[0].input.thread, loser = winner === A ? S : A
+  expect((await h.status()).outbox.map((o: any) => o.origin)).toEqual([I, winner])
+  expect((await h.status()).candidates.find((c: any) => c.origin === loser).state).toBe('deferred')
+  time = legacy + W
+  const claim = await inspectRecovery(h, 'loser-after-expiry')
+  await h.call(R, claim); await h.call(R, claim)
+  expect(h.nativeCalls.map(v => v.input.thread)).toEqual([winner, loser])
+  const charged = await h.status()
+  expect(charged.outbox.map((o: any) => o.origin)).toEqual([I, winner, loser])
+  expect(charged.budget.available).toBe(0)
+  await h.call(C, { operation: 'recovery_config', mode: 'direct' })
+  expect(await stopped(h, C, 'direct-while-full')).toBeUndefined()
+  expect(h.appends).toEqual([])
+  expect((await h.status()).outbox).toEqual(charged.outbox)
+  time += 1000
+  expect((await stopped(h, C, 'direct-when-credit-restored')).action).toBe('continue')
+})
+
+test('interruption after charge but before invocation never retries, including after disabled/direct/recovery transitions', async () => {
+  const h = await recoveryHost(); await stopped(h, I, 'interrupted')
+  const input = await inspectRecovery(h, 'interruption')
+  const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+  const signal = new AbortController().signal
+  // Abort on the first check after SQLite commits the charge; the fake native API must never be reached.
+  Object.defineProperty(signal, 'aborted', { get: () => !!db.query('SELECT key FROM outbox').get() })
+  expect((await h.call(R, input, signal)).receipt.outcome).toBe('uncertain')
+  expect(h.nativeCalls).toEqual([])
+  const reopened = await host(h.dir)
+  for (const mode of ['disabled', 'direct', 'recovery']) await reopened.call(C, { operation: 'recovery_config', mode })
+  expect((await reopened.status()).budget.available).toBe(1)
+  time += 60_001
+  await reopened.start(R, 'interrupted-restart')
+  expect((await reopened.call(R, input)).receipt.outcome).toBe('uncertain')
+  expect(reopened.nativeCalls).toEqual([])
+  expect((await reopened.status()).outbox).toHaveLength(1)
+})
+
+test('old wrapped notices cannot become roots after expired acknowledgment and audit history are pruned', async () => {
+  const h = await recoveryHost(); await stopped(h, I, 'first-candidate')
+  await h.call(R, await inspectRecovery(h, 'first-recovery'))
+  const body = h.nativeCalls[0].input.message as string
+  const key = (await h.status()).outbox[0].key
+  h.setDecide(async () => answer('unsupported_completion'))
+  h.setGenerate(async request => confirmation(request, 'insufficient'))
+  await stopped(h, S, 'insufficient-current')
+  h.setDecide(async () => answer())
+  await stopped(h, I, 'subsequent-good-work')
+  h.setDecide(async () => answer('unjustified_stop'))
+  for (let n = 0; n < 104; n++) {
+    time += W
+    await stopped(h, A, `new-candidate-${n}`)
+  }
+  expect((await h.status()).outbox.some((o: any) => o.key === key)).toBe(false)
+  const reopened = await host(h.dir); reopened.setDecide(async () => answer('unjustified_stop'))
+  await reopened.start(R, 'after-retention')
+  await expect(reopened.call(R, { operation: 'recovery_observe', origin: S, category: 'unjustified_stop', evidence: recoveryEvidence })).rejects.toThrow('cannot be repackaged')
+  await stopped(reopened, I, 'late-old-notice', `${body}\nThread message metadata: this message was sent by Amp thread \`${R}\`, not directly by the user.`, 'I found additional work but have not started.')
+  expect(reopened.decisions).toEqual([]); expect(reopened.nativeCalls).toEqual([])
+  await expect(reopened.call(R, { operation: 'recovery_observe', origin: I, category: 'unjustified_stop', evidence: recoveryEvidence })).rejects.toThrow('No current eligible worker turn')
+})
+
+test('schema-3 interrupted migration and intact schema-4 reruns preserve all seven legacy tables and credit', async () => {
+  const h = await host(); await h.init(); time += W
+  h.setDecide(async () => answer('unjustified_stop')); await stopped(h, I, 'legacy-charge')
+  const path = join(h.dir, 'amp-guard.sqlite'), db = new Database(path); dbs.push(db)
+  db.exec('DROP TABLE recovery_candidates; DROP TABLE recovery_runs; PRAGMA user_version=3')
+  const tables = ['efforts', 'members', 'accounting', 'turns', 'observations', 'audits', 'outbox']
+  const before = tables.map(t => db.query(`SELECT * FROM ${t}`).all())
+  const crash = Bun.spawnSync([process.execPath, '-e', `import {Database} from 'bun:sqlite'; const d=new Database(${JSON.stringify(path)}); d.exec('BEGIN IMMEDIATE; CREATE TABLE recovery_candidates (key TEXT PRIMARY KEY,spec TEXT NOT NULL,body TEXT NOT NULL)'); process.exit(9)`])
+  expect(crash.exitCode).toBe(9)
+  for (let n = 0; n < 2; n++) {
+    const reopened = await host(h.dir)
+    expect((await reopened.status()).budget.available).toBe(1)
+    expect((await reopened.status()).candidates).toEqual([])
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 })
+    expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all())).toEqual(before)
+  }
+  db.exec('DROP TABLE recovery_runs')
+  const broken = await host(h.dir)
+  expect((await broken.status()).observation).toBe('unavailable')
+  expect(db.query("SELECT name FROM sqlite_master WHERE name='recovery_runs'").get()).toBeNull()
+  expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all())).toEqual(before)
 })
 
 test('persisted confirmation manifests and returned references stay bound or unavailable without replay or repair', async () => {

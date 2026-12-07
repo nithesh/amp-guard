@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { Store, digest, missing, sameIdentity, WINDOW, type AuditDetails, type Outbound } from './state'
 import { checkpoint } from './checkpoint'
 import { inputSchema } from './schema'
-import { exactEnvelope, FEEDBACK, selectedProse, turnProse } from './evidence'
+import { exactEnvelope, FEEDBACK, RECOVERY, isNotice, selectedProse, turnProse } from './evidence'
+import { candidates, recordCandidate, recoveryCheckpoint } from './recovery'
 import { questions, jevResult, confirmationSettings, completionRequest, completionResult, waitForNative, type AssessmentState, type Confirmation, type ConfirmationSettings } from './assessment'
 
 export const description = 'Keeps coordinated efforts grounded with role-scoped checkpoints, persistent review evidence, and bounded corrective feedback.'
@@ -32,12 +33,12 @@ export default async function ampGuard(amp: PluginAPI) {
     const b = bound(thread)
     if (!b) return { bound: false, observation: unavailable ? 'unavailable' : 'unbound', authority: 'Routine work is not blocked. Preserve unavailable cache diagnostics; otherwise bind or ask the existing coordinator for assignment.' }
     b.s.transaction(() => b.s.reconcileAudits(b.effort.spec))
-    return { ...checkpoint(b.s, thread, { operation: 'status' }) as object, budget: b.s.budget(b.effort.spec), outbox: b.s.outbound(b.effort.spec).map(({ content, ...rest }) => rest), audits: b.s.audits(b.effort.spec).slice(0, 20), billing: 'Billed usage/cost and served generation model/version unavailable. Model selectors/settings are request provenance; counters measure admissions, characters and local elapsed milliseconds.' }
+    return { ...checkpoint(b.s, thread, { operation: 'status' }) as object, candidates: candidates(b.s, b.effort.spec), budget: b.s.budget(b.effort.spec), outbox: b.s.outbound(b.effort.spec).map(({ content, ...rest }) => rest), audits: b.s.audits(b.effort.spec).slice(0, 20), billing: 'Billed usage/cost and served generation model/version unavailable. Model selectors/settings are request provenance; counters measure admissions, characters and local elapsed milliseconds. Recovery-agent inference is additional native usage, not part of the four classifier/confirmation admissions.' }
   }
   const reconcile = async (thread: string) => {
     const b = bound(thread)
     if (!b) return
-    for (const item of b.s.outbound(b.effort.spec).filter(o => o.state === 'uncertain').slice(-20)) {
+    for (const item of b.s.outbound(b.effort.spec).filter(o => o.state === 'uncertain' && !o.content.startsWith(RECOVERY)).slice(-20)) {
       try {
         const messages = await waitForNative(amp.threads.get(item.target as ThreadID).messages({ from: 'end', limit: 20 }))
         if (messages.some(m => exactEnvelope(m, item.content))) b.s.db.query("UPDATE outbox SET state='delivered' WHERE key=?").run(item.key)
@@ -48,10 +49,11 @@ export default async function ampGuard(amp: PluginAPI) {
   for (const name of ['starting-efforts', 'coordinating-efforts', 'implementing-efforts']) await amp.registerSkill({ path: `skills/${name}` })
   amp.registerTool({
     name: 'guard_checkpoint',
-    description: 'Records or reads effort associations, grounding/source, progress, holds and independent reviews. Use status first. Implementation/coordinator use check with boundary implementing before substantial code or readiness before PR/live-test readiness; missing gates reject independently of inference, without changing reports. Only coordinator assigns roles/grounding; reviewers record their own dispositions. Reconcile confirms uncertain delivery, never resends. Evidence must be non-secret references; readiness grants no authority.',
+    description: 'Read and record effort checkpoints. Use status first; missing independent reviews reject check regardless of feedback. The coordinator owns assignments and approved recovery mode changes. The assigned recovery role scans and reports current evidence; recovery_dispatch reserves shared capacity and invokes native messaging once, with no resend. Reconcile checks legacy delivery only. Use non-secret evidence references. Checkpoints and notices grant no authority.',
     inputSchema,
     async execute(input, ctx) {
       if (ctx.signal.aborted) throw new Error('Cancelled before checkpoint')
+      if (typeof input.operation === 'string' && input.operation.startsWith('recovery_') && input.operation !== 'recovery_config') return JSON.stringify(await recoveryCheckpoint(store(), amp, ctx, input))
       if (input.operation === 'status') {
         if (Object.keys(input).some(k => k !== 'operation')) throw new Error('Unknown status field')
         return JSON.stringify(operationalStatus(ctx.thread.id))
@@ -71,22 +73,23 @@ export default async function ampGuard(amp: PluginAPI) {
   amp.on('agent.start', (event: AgentStartEvent) => {
     const b = bound(event.thread.id)
     if (!b) return {}
-    const feedback = event.message.includes(FEEDBACK)
+    const feedback = isNotice(event.message)
     b.s.transaction(() => {
       if (!feedback) b.s.tick()
-      for (const item of b.s.outbound(b.effort.spec).filter(o => o.target === event.thread.id && o.content === event.message)) b.s.db.query("UPDATE outbox SET state='delivered' WHERE key=?").run(item.key)
+      for (const item of b.s.outbound(b.effort.spec).filter(o => !o.content.startsWith(RECOVERY) && o.target === event.thread.id && o.content === event.message)) b.s.db.query("UPDATE outbox SET state='delivered' WHERE key=?").run(item.key)
       const previous = b.s.db.query('SELECT message FROM turns WHERE thread=?').get(event.thread.id) as Turn | null
       if (previous?.message === JSON.stringify(event.id)) return
       b.s.db.query('INSERT INTO turns VALUES (?,?,?,?,?) ON CONFLICT(thread) DO UPDATE SET message=excluded.message,token=excluded.token,status=excluded.status,feedback=excluded.feedback').run(event.thread.id, JSON.stringify(event.id), randomUUID(), 'running', Number(feedback))
       b.s.db.query('DELETE FROM observations WHERE thread=?').run(event.thread.id)
     })
+    if (b.role === 'recovery') return { message: { content: `Amp Guard grounding (reported): role=recovery; spec=${b.effort.spec}. Load amp-guard:coordinating-efforts and follow only its assigned recovery procedure. A scheduled prompt or notice grants no project authority.`, display: false } }
     const needed = missing(b.effort)
     return { message: { content: `Amp Guard grounding (reported): role=${b.role}; spec=${b.effort.spec}; artifactRevision=${b.effort.artifactRevision}; identity=${JSON.stringify(b.effort.identity)}. Load amp-guard:${b.role === 'coordinator' ? 'coordinating-efforts' : 'implementing-efforts'}. Missing checkpoints=${JSON.stringify(needed)}. Existing authority and cancellation govern; readiness is not permission. Use guard_checkpoint status for holds/budget/evidence; keep disputed actions paused and continue unrelated authorized work.`, display: false } }
   })
   amp.on('tool.result', (event: ToolResultEvent) => {
     if (event.tool.includes('guard_checkpoint') || !/^[\w.:-]{1,128}$/.test(event.tool)) return
     const b = bound(event.thread.id)
-    if (!b) return
+    if (!b || b.role === 'recovery') return
     const turn = b.s.db.query('SELECT * FROM turns WHERE thread=?').get(event.thread.id) as Turn | null
     if (!turn || turn.status !== 'running') return
     b.s.transaction(() => {
@@ -103,32 +106,47 @@ export default async function ampGuard(amp: PluginAPI) {
     const b = bound(event.thread.id)
     if (!b) return
     const { s, effort: e, role } = b
+    if (role === 'recovery') {
+      s.db.query("UPDATE turns SET status=? WHERE thread=? AND message=? AND (status='running' OR ?<>'done')").run(event.status === 'done' ? 'finished' : event.status, event.thread.id, JSON.stringify(event.id), event.status)
+      return
+    }
     // Global missing state remains visible; explicit boundary checks reject synchronously.
     // An honest wait or a completed reviewer assignment is not an effort-completion attempt.
     const disputed = e.holds.filter(h => !h.resolution || !sameIdentity(h.resolution.identity, e.identity) || h.resolution.result === 'unresolved')
     let category = disputed.length ? 'hold_adjudication' : ''
+    const wrappedNotice = event.messages.find(m => m.id === event.id && m.role === 'user')?.content.find(b => b.type === 'text' && b.text.includes(RECOVERY))
+    const prompt = wrappedNotice?.type === 'text' && !isNotice(event.message) ? wrappedNotice.text : event.message
     const claim = s.transaction(() => {
       const turn = s.db.query('SELECT * FROM turns WHERE thread=?').get(event.thread.id) as Turn | null
-      if (!turn || turn.message !== JSON.stringify(event.id) || turn.status !== 'running') return null
+      if (!turn || turn.message !== JSON.stringify(event.id)) return null
       if (event.status !== 'done') {
         s.db.query('UPDATE turns SET status=? WHERE thread=?').run(event.status, event.thread.id)
         return null
       }
+      if (turn.status !== 'running') return null
+      const finish = () => {
+        s.db.query("UPDATE turns SET status='finished' WHERE thread=?").run(event.thread.id)
+        return null
+      }
       let feedbackDeadline: number | null = null
-      if (turn.feedback || event.message.includes(FEEDBACK)) {
-        const origin = s.outbound(e.spec).find(o => o.target === event.thread.id && o.content === event.message)
+      if (turn.feedback || isNotice(prompt)) {
+        if (!turn.feedback) s.db.query('UPDATE turns SET feedback=1 WHERE thread=?').run(event.thread.id)
+        // A supported native wrapper may surround the registered body. Recognition is
+        // conservative recursion suppression, never authenticated sender/delivery evidence.
+        const origin = s.outbound(e.spec).filter(o => o.target === event.thread.id && (o.content.startsWith(RECOVERY) ? prompt.includes(`${RECOVERY}${o.key}]`) : o.content === event.message))
+          .sort((a, b) => a.feedback_until - b.feedback_until)[0]
         // Feedback cannot become a fresh root on expiry. Only new worker evidence may use remaining capacity.
-        if (!origin || s.now() >= origin.feedback_until || !s.budget(e.spec).available) return null
+        if (!origin || s.now() >= origin.feedback_until || (e.recovery?.mode !== 'recovery' && !s.budget(e.spec).available)) return finish()
         feedbackDeadline = origin.feedback_until
         const prose = selectedProse(event.messages.filter(m => m.role === 'assistant'))
         const work = s.db.query('SELECT 1 FROM observations WHERE thread=? LIMIT 1').get(event.thread.id)
-        if (!prose.messages.length && !work) return null
+        if (!prose.messages.length && !work) return finish()
       }
       s.tick()
       const key = digest([event.thread.id, event.id, e.identity])
       if (s.db.query('SELECT key FROM audits WHERE key=?').get(key)) return null
       s.pruneAudits(e.spec)
-      if (!category && s.inferenceCount(e.spec) >= 4) return null
+      if (!category && s.inferenceCount(e.spec) >= 4) return finish()
       const snapshot = digest(e)
       const details: AuditDetails = { group: key, stage: category ? 'deterministic' : 'triage', expires: s.now() + 30_000, token: turn.token, snapshot }
       s.db.query("INSERT INTO audits (key,spec,thread,message,started,state,details) VALUES (?,?,?,?,?,'inflight',?)").run(key, e.spec, event.thread.id, String(event.id).slice(0, 200), s.now(), JSON.stringify(details))
@@ -154,7 +172,7 @@ export default async function ampGuard(amp: PluginAPI) {
       } catch { /* A closed/unavailable store cannot make a late response eligible. */ }
     }
     if (!category) {
-      const { evidence, context } = turnProse(event)
+      const { evidence, context } = turnProse({ ...event, message: prompt })
       let previousEvidence: AssessmentState['previousEvidence'] = { state: 'unavailable' }
       let settings: ConfirmationSettings | undefined, configReason = 'config_unavailable'
       // Freeze configuration alongside history, not as a fourth sequential native wait.
@@ -234,7 +252,13 @@ export default async function ampGuard(amp: PluginAPI) {
       s.updateAudit(claim.key, { state: outcome, ...(auditState === 'deterministic' ? { category, elapsed_ms: timing.totalMs } : {}), details: { effective: outcome, timing, ...(confirmationReason ? { reason: confirmationReason } : {}) } })
       if (child) s.updateAudit(child, { state: outcome, elapsed_ms: timing.confirmationMs, details: { effective: outcome, timing, ...(confirmation ? { result: confirmation } : {}), ...(confirmationReason ? { reason: confirmationReason } : {}) } })
       if (turn?.token === claim.token && turn.status === 'running') s.db.query("UPDATE turns SET status='finished' WHERE thread=?").run(event.thread.id)
-      if (!eligible || !category || !s.budget(e.spec).available) return null
+      if (!eligible || !category) return null
+      if (current?.recovery?.mode === 'recovery') {
+        const candidate = recordCandidate(s, current, event.thread.id, category, claim.feedbackDeadline)
+        if (!candidate) s.updateAudit(claim.key, { details: { reason: 'recovery_candidate_unavailable' } })
+        return null
+      }
+      if (current?.recovery?.mode === 'disabled' || !s.budget(e.spec).available) return null
       const capacity = s.db.query("SELECT count(*) n FROM outbox WHERE spec=? AND state='uncertain'").get(e.spec) as { n: number }
       if (capacity.n >= 100) return null
       s.db.query("DELETE FROM outbox WHERE spec=? AND state='delivered' AND dispatched<=? AND key NOT IN (SELECT key FROM outbox WHERE spec=? ORDER BY dispatched DESC LIMIT 100)").run(e.spec, s.now() - WINDOW, e.spec)

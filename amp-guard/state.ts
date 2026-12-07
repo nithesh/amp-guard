@@ -4,7 +4,7 @@ import { dirname } from 'node:path'
 import { createHash } from 'node:crypto'
 import { completionResult, jevResult, validateManifest, type Confirmation, type ConfirmationSettings, type ReferenceManifest } from './assessment'
 
-export type Role = 'coordinator' | 'implementation' | 'architecture' | 'security'
+export type Role = 'coordinator' | 'implementation' | 'architecture' | 'security' | 'recovery'
 export type Identity = { grounding: string; approach: string; source: string; series: string }
 export type Contract = { outcome: string; scope: string; decisions: string; authority: string; delivery: string[] }
 export type Review = Identity & { reviewer: string; kind: 'architecture' | 'security'; stage: 'design' | 'source'; disposition: 'accepted' | 'changes_requested'; evidence: string; findings: string[]; artifactRevision: number }
@@ -17,10 +17,11 @@ export type Effort = {
   securityReviewDue?: boolean
   revisionEvidence?: string
   handoffs?: { from: string; to: string; role: Role; evidence: string }[]
+  recovery?: { mode: 'direct' | 'recovery' | 'disabled'; epoch: string; thread?: string }
 }
 
 export const WINDOW = 30 * 60 * 1000
-export type Outbound = { key: string; spec: string; origin: string; target: string; category: string; content: string; dispatched: number; state: 'uncertain' | 'delivered'; feedback_until: number }
+export type Outbound = { key: string; spec: string; origin: string; target: string; category: string; content: string; dispatched: number; state: 'uncertain' | 'delivered' | 'native_call_returned'; feedback_until: number }
 export type AuditDetails = {
   group: string; stage: 'triage' | 'confirmation' | 'deterministic'; expires: number; token: string; snapshot: string
   candidate?: string; effective?: string; reason?: string; settings?: ConfirmationSettings; manifest?: ReferenceManifest
@@ -64,7 +65,7 @@ export class Store {
       this.db.exec('PRAGMA busy_timeout=5000;')
       this.transaction(() => {
         const version = (this.db.query('PRAGMA user_version').get() as { user_version: number }).user_version
-        if (version === 2 || version === 3) {
+        if (version === 2 || version === 3 || version === 4) {
           // Existing accounting is authoritative only with its charge-bearing schema intact.
           const columns = {
             efforts: ['spec', 'body'], members: ['thread', 'spec', 'role'], accounting: ['singleton', 'not_before', 'high_water'],
@@ -84,6 +85,13 @@ export class Store {
             if (!actual.some(c => c.name === 'details')) throw new Error('Incomplete Amp Guard audit schema; preserve cache diagnostics.')
             for (const { spec } of this.db.query('SELECT DISTINCT spec FROM audits').all() as { spec: string }[]) this.audits(spec)
           }
+          if (version !== 4) this.db.exec(`CREATE TABLE recovery_candidates (key TEXT PRIMARY KEY, spec TEXT NOT NULL, body TEXT NOT NULL);
+            CREATE TABLE recovery_runs (spec TEXT NOT NULL, token TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(spec,token)); PRAGMA user_version=4;`)
+          else for (const table of ['recovery_candidates', 'recovery_runs']) {
+            const actual = this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]
+            const expected = table === 'recovery_candidates' ? ['key', 'spec', 'body'] : ['spec', 'token', 'body']
+            if (expected.some(name => !actual.some(c => c.name === name))) throw new Error('Incomplete recovery schema; preserve cache diagnostics.')
+          }
           return
         }
         if (version !== 0 || this.db.query("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get()) throw new Error('Unsupported Amp Guard state schema; preserve cache diagnostics.')
@@ -94,7 +102,9 @@ export class Store {
           CREATE TABLE observations (thread TEXT NOT NULL, tool_id TEXT NOT NULL, tool TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY(thread,tool_id));
           CREATE TABLE audits (key TEXT PRIMARY KEY, spec TEXT NOT NULL, thread TEXT NOT NULL, message TEXT NOT NULL, started INTEGER NOT NULL, state TEXT NOT NULL, model TEXT, input_chars INTEGER NOT NULL DEFAULT 0, elapsed_ms INTEGER NOT NULL DEFAULT 0, category TEXT, details TEXT);
           CREATE TABLE outbox (key TEXT PRIMARY KEY, spec TEXT NOT NULL, origin TEXT NOT NULL, target TEXT NOT NULL, category TEXT NOT NULL, content TEXT NOT NULL, dispatched INTEGER NOT NULL, state TEXT NOT NULL, feedback_until INTEGER NOT NULL);
-          PRAGMA user_version=3;`)
+          CREATE TABLE recovery_candidates (key TEXT PRIMARY KEY, spec TEXT NOT NULL, body TEXT NOT NULL);
+          CREATE TABLE recovery_runs (spec TEXT NOT NULL, token TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(spec,token));
+          PRAGMA user_version=4;`)
         const time = this.now()
         this.db.query('INSERT INTO accounting VALUES (1,?,?)').run(time + WINDOW, time)
       })
@@ -185,6 +195,9 @@ export class Store {
     let history = 0
     for (const group of groups.values()) {
       if (group.some(a => ['inflight', 'awaiting_confirmation'].includes(a.state) || ((a.details ? a.details.stage !== 'deterministic' : a.state !== 'deterministic') && a.started > this.now() - WINDOW))) continue
+      // A still-current unconfirmed completion must not become an independent recovery finding after audit churn.
+      if (group.some(a => a.category === 'unsupported_completion' && a.state !== 'confirmed' && a.details?.token &&
+        this.db.query('SELECT 1 FROM turns WHERE thread=? AND token=?').get(a.thread, a.details.token))) continue
       if (++history <= 100) continue
       for (const a of group) this.db.query('DELETE FROM audits WHERE key=?').run(a.key)
     }
