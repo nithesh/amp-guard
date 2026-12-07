@@ -3,7 +3,7 @@ import { Database } from 'bun:sqlite'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentEndEvent, PluginAPI, PluginToolDefinition, ThreadMessage } from '@ampcode/plugin'
+import type { AgentEndEvent, PluginAPI, PluginToolDefinition, ThreadMessage, ThreadMessagesOptions } from '@ampcode/plugin'
 import plugin from '../amp-guard'
 import { digest } from '../amp-guard/state'
 
@@ -13,7 +13,8 @@ const W = 1_800_000
 let time = 10_000_000
 let clock: ReturnType<typeof spyOn> | undefined
 const dirs: string[] = [], dbs: Database[] = []
-afterEach(() => { clock?.mockRestore(); clock = undefined; dbs.splice(0).forEach(d => d.close()); dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: true })) })
+const nativeThreads = new Map<string, { messages: Record<string, ThreadMessage[]>; activity: Record<string, string> }>()
+afterEach(() => { clock?.mockRestore(); clock = undefined; nativeThreads.clear(); dbs.splice(0).forEach(d => d.close()); dirs.splice(0).forEach(d => rmSync(d, { recursive: true, force: true })) })
 function answer(category = '', probability = 0.95) {
   return { model: 'fake-jev-contract-version', answers: Object.fromEntries(['unsupported_requirement', 'repeated_work', 'coordinator_duplication', 'unjustified_stop', 'unsupported_completion'].map(k => [k, { type: 'noul', noul: k === category ? probability : 0.05 }])) }
 }
@@ -25,7 +26,9 @@ async function host(existing?: string) {
   const dir = existing ?? mkdtempSync(join(tmpdir(), 'amp-guard-host-'))
   if (!existing) dirs.push(dir)
   const handlers: Record<string, Function> = {}, tools: PluginToolDefinition[] = [], skills: string[] = []
-  const messages: Record<string, ThreadMessage[]> = {}, appends: { target: string; content: string }[] = [], decisions: any[] = [], generations: any[] = []
+  if (!nativeThreads.has(dir)) nativeThreads.set(dir, { messages: {}, activity: {} })
+  const { messages, activity: callerActivity } = nativeThreads.get(dir)!
+  const appends: { target: string; content: string }[] = [], decisions: any[] = [], generations: any[] = []
   let decide = async (_request: any): Promise<any> => answer()
   let generate = async (request: any): Promise<any> => confirmation(request)
   let config: Record<string, unknown> = {}, readConfig = async () => structuredClone(config)
@@ -33,6 +36,21 @@ async function host(existing?: string) {
   const nativeCalls: { caller: string; tool: string; input: Record<string, unknown> }[] = []
   let native = async (_input: Record<string, unknown>): Promise<unknown> => ({ message: 'generic native result, not sender/delivery proof' })
   let activity = async (_target: string): Promise<string> => 'idle'
+  let readPage = async (_who: string, _options: ThreadMessagesOptions, page: ThreadMessage[]) => page
+  const compacted: Record<string, ThreadMessage[]> = {}
+  const nativeThread = (target: string) => ({
+    id: target,
+    state: { get: () => callerActivity[target] ? Promise.resolve(callerActivity[target]) : activity(target) },
+    async messages(options: ThreadMessagesOptions = {}) {
+      const { full, from = 'end', limit = 10, offset = 0, roles } = options
+      const rows = (full ? messages[target] : compacted[target] ?? messages[target]) ?? []
+      const filtered = roles ? rows.filter(m => m.role !== 'info' && roles.includes(m.role)) : rows
+      const span = Math.min(20, limit), end = Math.max(0, filtered.length - offset)
+      const page = from === 'start' ? filtered.slice(offset, offset + span) : filtered.slice(Math.max(0, end - span), end)
+      return readPage(target, options, structuredClone(page))
+    },
+    appendUserMessage: async ({ content }: { type: 'user-message'; content: string }) => { appends.push({ target, content }); await append(target, content) },
+  })
   const api = {
     system: { cacheDirectory: dir }, logger: { log() {} },
     configuration: { get: () => readConfig() },
@@ -40,12 +58,25 @@ async function host(existing?: string) {
     registerTool: (tool: PluginToolDefinition) => { tools.push(tool); return { unsubscribe() {} } },
     on: (name: string, handler: Function) => { handlers[name] = handler; return { unsubscribe() {} } },
     ai: { decide: async (request: any) => { decisions.push(request); return decide(request) }, generate: async (request: any) => { generations.push(request); return generate(request) } },
-    threads: { get: (target: string) => ({ state: { get: () => activity(target) }, messages: async () => (messages[target] ?? []).slice(-20), appendUserMessage: async ({ content }: { type: 'user-message'; content: string }) => { appends.push({ target, content }); await append(target, content) } }) },
+    threads: { get: nativeThread },
   } as unknown as PluginAPI
   await plugin(api)
-  const call = async (who: string, input: Record<string, unknown>, signal = new AbortController().signal) => JSON.parse(await tools[0].execute(input, { thread: { id: who }, signal, tools: { call: async (tool: string, input: Record<string, unknown>) => { nativeCalls.push({ caller: who, tool, input }); return native(input) } } } as any) as string)
+  const call = async (who: string, input: Record<string, unknown>, signal = new AbortController().signal) => JSON.parse(await tools[0].execute(input, { thread: nativeThread(who), signal, tools: { call: async (tool: string, input: Record<string, unknown>) => { nativeCalls.push({ caller: who, tool, input }); return native(input) } } } as any) as string)
   const status = () => call(C, { operation: 'status' })
-  const start = async (who: string, id: string, message = 'Continue the agreed effort') => handlers['agent.start']({ thread: { id: who }, id, message }, {})
+  const hookStart = async (who: string, id: ThreadMessage['id'], message = 'Continue the agreed effort') => handlers['agent.start']({ thread: { id: who }, id, message }, {})
+  const wake = (who: string, id: ThreadMessage['id'], text = 'Inspect changed evidence.') => {
+    ;(messages[who] ??= []).push({ role: 'user', id, content: [{ type: 'text', text }] })
+    callerActivity[who] = 'running'
+  }
+  const openTool = (who: string, id: ThreadMessage['id'], name = 'code_exec', input = {}) => {
+    ;(messages[who] ??= []).push({ role: 'assistant', id: `${id}-tool`, stopReason: 'tool_use', content: [{ type: 'tool_use', id: `${id}-use`, name, input }] })
+  }
+  const start = async (who: string, id: string, message = 'Continue the agreed effort') => {
+    if (who === R || who === R2) wake(who, id, message)
+    const result = await hookStart(who, id, message)
+    if (who === R || who === R2) openTool(who, id)
+    return result
+  }
   const end = async (who: string, id: string, options: Partial<Pick<AgentEndEvent, 'message' | 'status' | 'messages'>> = {}) => {
     const event: AgentEndEvent = { thread: { id: who as AgentEndEvent['thread']['id'] }, id, message: 'Continue the agreed effort', status: 'done', messages: [{ role: 'user', id, content: [{ type: 'text', text: 'Continue the effort' }] }, { role: 'assistant', id: `${id}-answer`, content: [{ type: 'text', text: 'I stopped and need owner approval to fix the local fixture.' }] }], ...options }
     return handlers['agent.end'](event, {})
@@ -54,7 +85,7 @@ async function host(existing?: string) {
   const bind = { operation: 'bind', spec: 'https://ampcode.com/artifacts/managed-effort', artifactRevision: 1, contract: { outcome: 'Working journey', scope: 'Local work only', decisions: 'Use native APIs', authority: 'Local fixture repair allowed; publication and activation need explicit approval', delivery: ['journey', 'review'] }, approach: 'proposal-1', source: 'tree-1', series: 'uncommitted-1' }
   const init = async () => { await call(C, bind); for (const [thread, role] of [[I, 'implementation'], [A, 'architecture'], [S, 'security']]) await call(C, { operation: 'assign', thread, role }) }
   const review = async (who: string, stage: string) => call(who, { operation: 'review', kind: who === A ? 'architecture' : 'security', stage, disposition: 'accepted', identity: (await status()).identity, evidence: 'https://ampcode.com/artifacts/review', findings: [] })
-  return { dir, handlers, tools, skills, messages, appends, decisions, generations, call, status, start, end, turn, init, review, bind, nativeCalls, setNative: (f: typeof native) => { native = f }, setActivity: (f: typeof activity) => { activity = f }, setDecide: (f: typeof decide) => { decide = f }, setGenerate: (f: typeof generate) => { generate = f }, setConfig: (value: typeof config) => { config = value }, setConfigRead: (f: typeof readConfig) => { readConfig = f }, setAppend: (f: typeof append) => { append = f } }
+  return { dir, handlers, tools, skills, messages, compacted, callerActivity, appends, decisions, generations, call, status, start, hookStart, wake, openTool, end, turn, init, review, bind, nativeCalls, setNative: (f: typeof native) => { native = f }, setActivity: (f: typeof activity) => { activity = f }, setReadPage: (f: typeof readPage) => { readPage = f }, setDecide: (f: typeof decide) => { decide = f }, setGenerate: (f: typeof generate) => { generate = f }, setConfig: (value: typeof config) => { config = value }, setConfigRead: (f: typeof readConfig) => { readConfig = f }, setAppend: (f: typeof append) => { append = f } }
 }
 
 test('public registration, unbound behavior and persistent cold-start cooldown are non-model', async () => {
@@ -767,7 +798,7 @@ test('v2 migration converges after interrupted DDL without losing rows, cooldown
   const h = await host(); await h.init(); time += W
   await h.turn(I, 'legacy-one'); await h.turn(I, 'legacy-two')
   const path = join(h.dir, 'amp-guard.sqlite'), db = new Database(path); dbs.push(db)
-  db.exec('DROP TABLE recovery_candidates; DROP TABLE recovery_runs; ALTER TABLE audits DROP COLUMN details; PRAGMA user_version=2;')
+  db.exec('DROP TABLE recovery_candidates; DROP TABLE recovery_runs; DROP TABLE recovery_ends; ALTER TABLE audits DROP COLUMN details; PRAGMA user_version=2;')
   const tables = ['efforts', 'members', 'accounting', 'turns', 'observations', 'audits', 'outbox']
   const before = tables.map(t => db.query(`SELECT * FROM ${t}`).all())
   const crash = Bun.spawnSync([process.execPath, '-e', `import {Database} from 'bun:sqlite'; const db=new Database(${JSON.stringify(path)}); db.exec('BEGIN IMMEDIATE; ALTER TABLE audits ADD COLUMN details TEXT; PRAGMA user_version=3'); process.exit(7)`])
@@ -776,7 +807,7 @@ test('v2 migration converges after interrupted DDL without losing rows, cooldown
   for (let attempt = 0; attempt < 2; attempt++) {
     const reopened = await host(h.dir)
     expect((await reopened.status()).spec).toBe(h.bind.spec)
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 })
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 })
     expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all().map((r: any) => { const { details, ...rest } = r; return rest }))).toEqual(before)
   }
   const reopened = await host(h.dir)
@@ -823,6 +854,154 @@ async function inspectRecovery(h: Host, run: string, verdict = 'resume') {
   return { operation: 'recovery_dispatch', ...fields }
 }
 
+test('AW-003 missing start converges to one scan across concurrent claim, interrupted investigation, reopen and late starts', async () => {
+  const h = await recoveryHost()
+  await h.start(R, 'z-previous'); await h.end(R, 'z-previous')
+  for (const who of [I, A, S]) await stopped(h, who, `stopped-${who}`)
+  h.wake(R, 'a-scheduled'); h.openTool(R, 'a-scheduled')
+  const commenced = Promise.withResolvers<void>(), unblock = Promise.withResolvers<void>()
+  const investigated: string[] = []
+  h.setReadPage(async (who, options, page) => {
+    if (who !== R && options.offset === 0 && !investigated.includes(who)) {
+      investigated.push(who)
+      if (who === I) { commenced.resolve(); await unblock.promise; throw new Error('Interrupted after scan reservation') }
+    }
+    return page
+  })
+  const scan = { operation: 'recovery_scan' }
+  const reopened = await host(h.dir)
+  const competingHead = Promise.withResolvers<void>(), releaseCompeting = Promise.withResolvers<void>()
+  let callerPages = 0
+  reopened.setReadPage(async (who, _options, page) => {
+    if (who === R && ++callerPages === 2) { competingHead.resolve(); await releaseCompeting.promise }
+    return page
+  })
+  const otherClaim = reopened.call(R, scan)
+  await competingHead.promise
+  const first = h.call(R, scan)
+  await commenced.promise
+  const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+  const caller = () => db.query('SELECT message, token, status FROM turns WHERE thread=?').get(R)
+  const observed = caller()
+  expect(observed).toMatchObject({ message: '"a-scheduled"', status: 'running' })
+  await h.hookStart(R, 'z-previous'); await reopened.hookStart(R, 'a-scheduled')
+  releaseCompeting.resolve()
+  const concurrent = await Promise.all([otherClaim, h.call(R, scan)])
+  for (const result of concurrent) expect(result.candidates.map((c: any) => c.origin)).toEqual([I, A])
+  expect(caller()).toEqual(observed)
+  unblock.resolve()
+  const result = await first
+  expect(result.candidates[0]).toMatchObject({ observation: 'unavailable_or_stale' })
+  expect(result.candidates[1]).toMatchObject({ origin: A, inspection: { eligible: true } })
+  expect(investigated).toEqual([I, A])
+  expect(db.query('SELECT token FROM recovery_runs').all()).toEqual([{ token: (observed as { token: string }).token }])
+  expect((await reopened.status()).budget.available).toBe(2)
+  expect(h.nativeCalls).toEqual([])
+})
+
+test('AW-003 terminal delivery during native reads fences an uncaptured ID across reopen; old start cannot replace a newer scan', async () => {
+  for (const status of ['done', 'cancelled', 'error'] as const) {
+    const h = await recoveryHost(); await h.start(R, 'previous'); await h.end(R, 'previous')
+    h.wake(R, 'uncaptured'); h.openTool(R, 'uncaptured')
+    const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+    let reads = 0
+    h.setReadPage(async (who, _opts, page) => {
+      // Keep native projection stale/open on purpose; only the delivered end can fence this.
+      if (who === R && ++reads === 2) await h.end(R, 'uncaptured', { status })
+      return page
+    })
+    await expect(h.call(R, { operation: 'recovery_scan' })).rejects.toThrow('Inactive')
+    const reopened = await host(h.dir)
+    await reopened.hookStart(R, 'uncaptured')
+    await expect(reopened.call(R, { operation: 'recovery_scan' })).rejects.toThrow('Inactive')
+    expect(db.query('SELECT message,status FROM turns WHERE thread=?').get(R)).toEqual({ message: '"previous"', status: 'finished' })
+    expect(db.query('SELECT token FROM recovery_runs').all()).toEqual([])
+  }
+  const h = await recoveryHost(); await h.start(R, 'base'); await h.end(R, 'base')
+  h.wake(R, 'stale-start')
+  const savedHead = Promise.withResolvers<void>(), returnHead = Promise.withResolvers<void>()
+  let reads = 0
+  h.setReadPage(async (who, _opts, page) => {
+    if (who === R && ++reads === 2) { savedHead.resolve(); await returnHead.promise }
+    return page
+  })
+  const late = h.hookStart(R, 'stale-start')
+  await savedHead.promise
+  h.wake(R, 'new-start'); h.openTool(R, 'new-start')
+  await stopped(h, I, 'needs-inspection')
+  const scan = { operation: 'recovery_scan' }
+  const newer = await h.call(R, scan)
+  returnHead.resolve(); await late
+  const reopened = await host(h.dir)
+  await reopened.hookStart(R, 'new-start')
+  const rerun = await reopened.call(R, scan)
+  expect(rerun.candidates[0].inspection.observation).toBe(newer.candidates[0].inspection.observation)
+  expect(rerun.candidates[0].views).toBeUndefined()
+})
+
+test('AW-003 demands positive unresolved active tool evidence and revalidates the caller after target freshness', async () => {
+  for (const outcome of ['idle', 'wrong-tool', 'wrong-operation', 'pending', 'wrapped-cancelled-result', 'wrapped-complete-result', 'wrapped-multiple-tools', 'wrong-result', 'mixed-results', 'no-stop', 'terminal-assistant', 'missing-predecessor', 'abort']) {
+    const h = await recoveryHost(); await h.start(R, 'old'); await h.end(R, 'old')
+    h.wake(R, 400)
+    const tool = outcome.startsWith('wrapped-') ? 'code_exec' : outcome === 'wrong-tool' ? 'read_thread' : 'guard_checkpoint'
+    h.openTool(R, 400, tool, tool === 'code_exec' ? { code: 'return nativeGuardCheckpoint()' } : { operation: outcome === 'wrong-operation' ? 'recovery_report' : 'recovery_scan' })
+    if (outcome === 'idle') h.callerActivity[R] = 'idle'
+    if (outcome === 'missing-predecessor') h.messages[R] = h.messages[R].slice(-2)
+    if (outcome === 'no-stop' || outcome === 'terminal-assistant') {
+      const assistant = h.messages[R].at(-1)!
+      if (assistant.role === 'assistant') assistant.stopReason = outcome === 'no-stop' ? undefined : 'end_turn'
+    }
+    if (outcome === 'wrapped-multiple-tools') {
+      const assistant = h.messages[R].at(-1)!
+      if (assistant.role === 'assistant') assistant.content.push({ type: 'tool_use', id: 'sibling', name: 'artifact', input: {} })
+    }
+    if (['pending', 'wrapped-cancelled-result', 'wrapped-complete-result', 'wrong-result', 'mixed-results'].includes(outcome)) {
+      h.messages[R].push({ role: 'user', id: 'projected-result', content: [{ type: 'tool_result', toolUseID: outcome === 'wrong-result' ? 'other-id' : '400-use', status: outcome === 'wrapped-cancelled-result' ? 'cancelled' : outcome === 'wrapped-complete-result' ? 'done' : 'pending' }] })
+      if (outcome === 'mixed-results') h.messages[R].push({ role: 'user', id: 'second-result', content: [{ type: 'tool_result', toolUseID: '400-use', status: 'done' }] })
+    }
+    const signal = new AbortController()
+    if (outcome === 'abort') h.setReadPage(async (_who, _opts, page) => { signal.abort(); return page })
+    const result = h.call(R, { operation: 'recovery_scan' }, signal.signal)
+    const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+    if (outcome === 'pending') {
+      expect((await result).candidates).toEqual([])
+      expect(db.query('SELECT message FROM turns WHERE thread=?').get(R)).toEqual({ message: '400' })
+    } else {
+      await expect(result).rejects.toThrow()
+      expect(db.query('SELECT token FROM recovery_runs').all()).toEqual([])
+    }
+  }
+  const h = await recoveryHost(); await stopped(h, I, 'target')
+  const dispatch = await inspectRecovery(h, 'caller')
+  h.setReadPage(async (who, _opts, page) => {
+    if (who === I && h.callerActivity[R] === 'running') h.callerActivity[R] = 'idle'
+    return page
+  })
+  expect((await h.call(R, dispatch)).state).toBe('deferred')
+  expect((await h.status()).budget.available).toBe(2)
+  expect(h.nativeCalls).toEqual([])
+})
+
+test('AW-003 cannot acquire a second scan through a mixed result inside one initiating boundary', async () => {
+  const h = await recoveryHost(); await stopped(h, I, 'candidate')
+  await h.start(R, 'only-root')
+  const scan = { operation: 'recovery_scan' }
+  const first = (await h.call(R, scan)).candidates[0]
+  h.messages[R].push({ role: 'user', id: 'mixed-result', content: [
+    { type: 'tool_result', toolUseID: 'only-root-use', status: 'done' },
+    { type: 'text', text: 'Ambiguous text in the tool result message.' },
+  ] })
+  h.openTool(R, 'second-wrapper')
+  await expect(h.call(R, scan)).rejects.toThrow('Inactive')
+  const mixed = h.messages[R].at(-2)!
+  if (mixed.role === 'user') mixed.content = mixed.content.filter(b => b.type === 'tool_result')
+  const repeated = (await h.call(R, scan)).candidates[0]
+  expect(repeated.inspection.observation).toBe(first.inspection.observation)
+  expect(repeated.views).toBeUndefined()
+  const db = new Database(join(h.dir, 'amp-guard.sqlite')); dbs.push(db)
+  expect(db.query('SELECT token FROM recovery_runs').all()).toHaveLength(1)
+})
+
 test('delayed native recovery charges once, routes substantive marked follow-up on the inherited deadline, and never creates a new root from a wrapped notice', async () => {
   const h = await recoveryHost()
   expect(await stopped(h, I, 'stopped')).toBeUndefined()
@@ -843,7 +1022,7 @@ test('delayed native recovery charges once, routes substantive marked follow-up 
   const meta = `Thread message metadata: this message was sent by Amp thread \`${R}\`, not directly by the user.`
   const wrapped = `${body}\n${meta}`
   const receive = async (id: string, report: string) => {
-    h.messages[I] = [{ role: 'user', id, content: [{ type: 'text', text: body }, { type: 'text', text: meta }] }, { role: 'assistant', id: `${id}-answer`, content: [{ type: 'text', text: report }] }]
+    h.messages[I] = [{ role: 'user', id, content: [{ type: 'text', text: body }, { type: 'text', text: meta }] }, { role: 'assistant', id: `${id}-answer`, stopReason: 'end_turn', content: [{ type: 'text', text: report }] }]
     await h.start(I, id, wrapped)
     return h.end(I, id, { message: wrapped, messages: h.messages[I] })
   }
@@ -888,8 +1067,8 @@ test('recovery scan has a persisted two-investigation cap and rotates ambiguity 
   let reads = 0
   h.setActivity(async () => { reads++; return 'idle' })
   const scan = await h.call(R, { operation: 'recovery_scan' })
-  expect(scan.candidates.map((c: any) => c.origin)).toEqual([I, A]); expect(reads).toBe(2)
-  expect((await h.call(R, { operation: 'recovery_scan' })).candidates).toHaveLength(2); expect(reads).toBe(2)
+  expect(scan.candidates.map((c: any) => c.origin)).toEqual([I, A]); expect(reads).toBe(4)
+  expect((await h.call(R, { operation: 'recovery_scan' })).candidates).toHaveLength(2); expect(reads).toBe(4)
   for (const c of scan.candidates) await h.call(R, { operation: 'recovery_report', id: c.key, observation: c.inspection.observation, verdict: 'ambiguous', evidence: recoveryEvidence })
   const reopened = await host(h.dir)
   expect((await reopened.call(R, { operation: 'recovery_scan' })).candidates.map((c: any) => c.origin)).toEqual([I, A])
@@ -964,15 +1143,23 @@ test('long recovery turns preserve bounded owner-choice and final-report endpoin
   const h = await recoveryHost()
   const prompt = 'Wait for my choice; do not select a backend for me.', report = 'The optional comparison is ready. The backend choice remains yours.'
   await stopped(h, I, 'long-owner-choice', prompt, report)
-  h.messages[I].splice(1, 0, ...Array.from({ length: 8 }, (_, n): ThreadMessage[] => [
+  h.messages[I].splice(1, 0, ...Array.from({ length: 11 }, (_, n): ThreadMessage[] => [
     { role: 'assistant', id: `detail-${n}`, stopReason: 'tool_use', content: [{ type: 'text', text: `Detail ${n}: ${'x'.repeat(1500)}` }, { type: 'tool_use', id: `read-${n}`, name: 'read_thread', input: {} }] },
     { role: 'user', id: `result-${n}`, content: [{ type: 'tool_result', toolUseID: `read-${n}`, status: 'done' }] },
   ]).flat())
+  h.compacted[I] = [{ role: 'user', id: 'summary', content: [{ type: 'text', text: 'Compaction summary, not the initiating instruction.' }] }, ...h.messages[I].slice(-4)]
+  const offsets: number[] = []
+  h.setReadPage(async (who, options, page) => {
+    if (who === I) { expect(options).toMatchObject({ full: true, from: 'end', limit: 20 }); offsets.push(options.offset!) }
+    return page
+  })
   await h.start(R, 'long-inspection')
   const c = (await h.call(R, { operation: 'recovery_scan' })).candidates[0]
   const view = c.views[0]
+  expect(offsets).toEqual([0, 19, 0])
   expect(view).toMatchObject({ eligible: true, context: { initiatingPrompt: { source: 'thread.messages', state: 'available' }, finalAssistant: { source: 'thread.messages', state: 'available' }, additionalProse: { truncated: true } } })
   expect(view.evidence[0].text).toBe(prompt); expect(view.evidence.at(-1).text).toBe(report)
+  expect(view.evidence.slice(1, -1).map((m: any) => [m.id, m.text.length])).toEqual([['detail-9', 1500], ['detail-10', 1500]])
   const fields = { id: c.key, observation: c.inspection.observation }
   await h.call(R, { operation: 'recovery_report', ...fields, verdict: 'wait', evidence: recoveryEvidence })
   expect((await h.call(R, { operation: 'recovery_dispatch', ...fields })).state).toBe('dismissed')
@@ -993,10 +1180,100 @@ test('long recovery turns preserve bounded owner-choice and final-report endpoin
   }
 })
 
+test('AW-004 refuses newer, incomplete, over-cap and incoherent boundaries without a recovery charge', async () => {
+  for (const failure of ['newer', 'mixed-result', 'prior-cancel', 'unfinished', 'cap', 'older-page', 'duplicate', 'cross-page-duplicate', 'head', 'activity', 'changed-on-dispatch']) {
+    const h = await recoveryHost(); await stopped(h, I, 'original')
+    const filler: ThreadMessage[] = Array.from({ length: failure === 'cap' ? 76 : 22 }, (_, n) => ({ role: 'info', id: `info-${n}`, content: [] }))
+    if (!['head', 'activity', 'unfinished'].includes(failure)) h.messages[I].splice(1, 0, ...filler)
+    if (failure === 'newer') h.messages[I].push({ role: 'user', id: 'other-prompt', content: [{ type: 'text', text: 'This is a different request.' }] })
+    if (failure === 'mixed-result') h.messages[I].splice(-1, 0, { role: 'user', id: 'ambiguous', content: [
+      { type: 'tool_result', toolUseID: 'read', status: 'done' }, { type: 'text', text: 'Potential newer prompt.' },
+    ] })
+    if (failure === 'prior-cancel') h.messages[I].splice(1, 0, { role: 'assistant', id: 'earlier-terminal', stopReason: 'cancelled', content: [{ type: 'text', text: 'An earlier segment was cancelled.' }] })
+    if (failure === 'unfinished') h.messages[I].push({ role: 'assistant', id: 'unknown-stop', content: [{ type: 'text', text: 'Not known to be finished.' }] })
+    const offsets: number[] = []
+    let nonOverlap: ThreadMessage | undefined
+    h.setReadPage(async (who, { offset = 0 }, page) => {
+      if (who !== I) return page
+      offsets.push(offset)
+      if (failure === 'older-page' && offset === 19) return page.slice(0, -1)
+      if (failure === 'duplicate' && offset === 19) return [page.at(-1)!, ...page]
+      if (failure === 'cross-page-duplicate') {
+        if (offset === 0) nonOverlap = page[1]
+        if (offset === 19) return [page[0], nonOverlap!, ...page.slice(2)] // keeps the exact prompt and overlap, duplicates another ID across pages
+      }
+      if (failure === 'head' && offsets.length === 1) h.messages[I].push({ role: 'user', id: 'moved-head', content: [{ type: 'text', text: 'Pause.' }] })
+      return page
+    })
+    if (failure === 'activity') {
+      let reads = 0
+      h.setActivity(async who => who === I && ++reads > 1 ? 'running' : 'idle')
+    }
+    await h.start(R, 'scan')
+    const c = (await h.call(R, { operation: 'recovery_scan' })).candidates[0]
+    if (failure === 'cap') expect(offsets).toEqual([0, 19, 38, 57, 0])
+    if (['older-page', 'duplicate', 'cross-page-duplicate', 'head', 'activity'].includes(failure)) {
+      expect(c).toMatchObject({ observation: 'unavailable_or_stale' })
+    } else {
+      const fields = { id: c.key, observation: c.inspection.observation }
+      await h.call(R, { operation: 'recovery_report', ...fields, verdict: 'resume', evidence: recoveryEvidence })
+      const dispatch = { operation: 'recovery_dispatch', ...fields }
+      if (failure === 'changed-on-dispatch') {
+        expect(c.views[0]).toMatchObject({ eligible: true, initiatingBoundary: 'current' })
+        // Change the first page from the far end, without moving the head or changing IDs.
+        h.messages[I][1].content = [{ type: 'text', text: 'Different observation since scan.' }]
+        await expect(h.call(R, dispatch)).rejects.toThrow('Target activity, verdict or evidence changed')
+      } else {
+        expect(c.views[0]).toMatchObject({ eligible: false, context: { finalAssistant: { state: 'unavailable' } } })
+        expect(c.views[0].evidence.map((m: any) => m.id)).not.toContain('original-answer')
+        await expect(h.call(R, dispatch)).rejects.toThrow('complete idle-turn evidence')
+      }
+    }
+    expect((await h.status()).budget.available).toBe(2)
+    expect((await h.status()).outbox).toEqual([])
+    expect(h.nativeCalls).toEqual([])
+  }
+})
+
+test('dispatch freshness closes after head read and after caller revalidation, including a routed recipient', async () => {
+  for (const race of ['activity-during-head', 'routed-prompt-during-caller']) {
+    const h = await recoveryHost()
+    const target = race === 'routed-prompt-during-caller' ? C : I
+    if (target === C) {
+      h.setDecide(async () => answer())
+      await stopped(h, C, 'coordinator-turn')
+      await h.call(I, { operation: 'hold', id: 'hold', action: 'publication', reason: 'Unresolved', evidence: recoveryEvidence[0] })
+    }
+    await stopped(h, I, 'origin')
+    const dispatch = await inspectRecovery(h, 'caller-turn')
+    let targetReads = 0, changed = false
+    h.setReadPage(async (who, _options, page) => {
+      if (who === target && ++targetReads === 2 && race === 'activity-during-head') {
+        h.callerActivity[target] = 'running'
+        changed = true
+      }
+      if (who === R && targetReads === 2 && !changed && race === 'routed-prompt-during-caller') {
+        h.wake(target, 'new-owner-prompt', 'Stop and wait for my decision.')
+        changed = true
+      }
+      return page
+    })
+    expect((await h.call(R, dispatch)).state).toBe('deferred')
+    expect(changed).toBe(true)
+    expect(h.nativeCalls).toEqual([])
+    expect((await h.status()).outbox).toEqual([])
+    expect((await h.status()).budget.available).toBe(2)
+  }
+})
+
 test('routed hold adjudication needs a current completed coordinator turn even when native activity is idle', async () => {
-  for (const outcome of ['healthy', 'locally-cancelled', 'native-cancelled', 'cancel-in-freshness-read', 'unavailable']) {
+  for (const outcome of ['healthy', 'newer-prompt', 'locally-cancelled', 'native-cancelled', 'cancel-in-freshness-read', 'unavailable']) {
     const h = await recoveryHost(); h.setDecide(async () => answer())
-    if (outcome !== 'unavailable') await stopped(h, C, 'coordinator-boundary')
+    if (outcome !== 'unavailable') {
+      await stopped(h, C, 'coordinator-boundary')
+      h.messages[C].splice(1, 0, ...Array.from({ length: 22 }, (_, n): ThreadMessage => ({ role: 'info', id: `progress-${n}`, content: [] })))
+    }
+    if (outcome === 'newer-prompt') h.messages[C].push({ role: 'user', id: 'next-coordinator-boundary', content: [{ type: 'text', text: 'A newer scope applies.' }] })
     if (outcome === 'locally-cancelled') await h.end(C, 'coordinator-boundary', { status: 'cancelled' })
     if (outcome === 'native-cancelled') h.messages[C].push({ role: 'assistant', id: 'interrupted-report', stopReason: 'cancelled', content: [{ type: 'text', text: 'Interrupted.' }] })
     const hold = await h.call(I, { operation: 'hold', id: 'hold', action: 'publication', reason: 'Unresolved', evidence: recoveryEvidence[0] })
@@ -1164,11 +1441,11 @@ test('old wrapped notices cannot become roots after expired acknowledgment and a
   await expect(reopened.call(R, { operation: 'recovery_observe', origin: I, category: 'unjustified_stop', evidence: recoveryEvidence })).rejects.toThrow('No current eligible worker turn')
 })
 
-test('schema-3 interrupted migration and intact schema-4 reruns preserve all seven legacy tables and credit', async () => {
+test('schema-3 interrupted migration and schema-5 reruns preserve all seven legacy tables and credit', async () => {
   const h = await host(); await h.init(); time += W
   h.setDecide(async () => answer('unjustified_stop')); await stopped(h, I, 'legacy-charge')
   const path = join(h.dir, 'amp-guard.sqlite'), db = new Database(path); dbs.push(db)
-  db.exec('DROP TABLE recovery_candidates; DROP TABLE recovery_runs; PRAGMA user_version=3')
+  db.exec('DROP TABLE recovery_candidates; DROP TABLE recovery_runs; DROP TABLE recovery_ends; PRAGMA user_version=3')
   const tables = ['efforts', 'members', 'accounting', 'turns', 'observations', 'audits', 'outbox']
   const before = tables.map(t => db.query(`SELECT * FROM ${t}`).all())
   const crash = Bun.spawnSync([process.execPath, '-e', `import {Database} from 'bun:sqlite'; const d=new Database(${JSON.stringify(path)}); d.exec('BEGIN IMMEDIATE; CREATE TABLE recovery_candidates (key TEXT PRIMARY KEY,spec TEXT NOT NULL,body TEXT NOT NULL)'); process.exit(9)`])
@@ -1177,7 +1454,7 @@ test('schema-3 interrupted migration and intact schema-4 reruns preserve all sev
     const reopened = await host(h.dir)
     expect((await reopened.status()).budget.available).toBe(1)
     expect((await reopened.status()).candidates).toEqual([])
-    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 })
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 })
     expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all())).toEqual(before)
   }
   db.exec('DROP TABLE recovery_runs')
@@ -1185,6 +1462,34 @@ test('schema-3 interrupted migration and intact schema-4 reruns preserve all sev
   expect((await broken.status()).observation).toBe('unavailable')
   expect(db.query("SELECT name FROM sqlite_master WHERE name='recovery_runs'").get()).toBeNull()
   expect(tables.map(t => db.query(`SELECT * FROM ${t}`).all())).toEqual(before)
+})
+
+test('schema-4 migration preserves the active recovery run, uncertain charge and all prior rows', async () => {
+  const h = await recoveryHost(); await stopped(h, I, 'charge-origin')
+  const dispatch = await inspectRecovery(h, 'legacy-running')
+  h.setNative(async () => { throw new Error('May already be delivered') })
+  expect((await h.call(R, dispatch)).receipt.outcome).toBe('uncertain')
+  const path = join(h.dir, 'amp-guard.sqlite'), db = new Database(path); dbs.push(db)
+  db.exec('DROP TABLE recovery_ends; PRAGMA user_version=4')
+  const tables = ['efforts', 'members', 'accounting', 'turns', 'observations', 'audits', 'outbox', 'recovery_candidates', 'recovery_runs']
+  const snapshot = () => tables.map(t => db.query(`SELECT * FROM ${t}`).all())
+  const before = snapshot()
+  const crash = Bun.spawnSync([process.execPath, '-e', `import {Database} from 'bun:sqlite'; const d=new Database(${JSON.stringify(path)}); d.exec('BEGIN IMMEDIATE; CREATE TABLE recovery_ends (thread TEXT NOT NULL,message TEXT NOT NULL,PRIMARY KEY(thread,message)); PRAGMA user_version=5'); process.exit(11)`])
+  expect(crash.exitCode).toBe(11)
+  expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 4 })
+  for (let n = 0; n < 2; n++) {
+    const reopened = await host(h.dir)
+    expect((await reopened.call(R, { operation: 'recovery_scan' })).candidates[0]).toMatchObject({ state: 'issued', receipt: { outcome: 'uncertain' } })
+    expect((await reopened.call(R, dispatch)).receipt.outcome).toBe('uncertain')
+    expect(reopened.nativeCalls).toEqual([])
+    expect((await reopened.status()).budget.available).toBe(1)
+    expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: 5 })
+    expect(snapshot()).toEqual(before)
+  }
+  db.exec('DROP TABLE recovery_ends')
+  const broken = await host(h.dir)
+  expect((await broken.status()).observation).toBe('unavailable')
+  expect(snapshot()).toEqual(before)
 })
 
 test('persisted confirmation manifests and returned references stay bound or unavailable without replay or repair', async () => {

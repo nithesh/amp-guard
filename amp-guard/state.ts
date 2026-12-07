@@ -65,7 +65,7 @@ export class Store {
       this.db.exec('PRAGMA busy_timeout=5000;')
       this.transaction(() => {
         const version = (this.db.query('PRAGMA user_version').get() as { user_version: number }).user_version
-        if (version === 2 || version === 3 || version === 4) {
+        if (version === 2 || version === 3 || version === 4 || version === 5) {
           // Existing accounting is authoritative only with its charge-bearing schema intact.
           const columns = {
             efforts: ['spec', 'body'], members: ['thread', 'spec', 'role'], accounting: ['singleton', 'not_before', 'high_water'],
@@ -85,12 +85,17 @@ export class Store {
             if (!actual.some(c => c.name === 'details')) throw new Error('Incomplete Amp Guard audit schema; preserve cache diagnostics.')
             for (const { spec } of this.db.query('SELECT DISTINCT spec FROM audits').all() as { spec: string }[]) this.audits(spec)
           }
-          if (version !== 4) this.db.exec(`CREATE TABLE recovery_candidates (key TEXT PRIMARY KEY, spec TEXT NOT NULL, body TEXT NOT NULL);
+          if (version < 4) this.db.exec(`CREATE TABLE recovery_candidates (key TEXT PRIMARY KEY, spec TEXT NOT NULL, body TEXT NOT NULL);
             CREATE TABLE recovery_runs (spec TEXT NOT NULL, token TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(spec,token)); PRAGMA user_version=4;`)
           else for (const table of ['recovery_candidates', 'recovery_runs']) {
             const actual = this.db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]
             const expected = table === 'recovery_candidates' ? ['key', 'spec', 'body'] : ['spec', 'token', 'body']
             if (expected.some(name => !actual.some(c => c.name === name))) throw new Error('Incomplete recovery schema; preserve cache diagnostics.')
+          }
+          if (version < 5) this.db.exec(`CREATE TABLE recovery_ends (thread TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY(thread,message)); PRAGMA user_version=5;`)
+          else {
+            const actual = this.db.query('PRAGMA table_info(recovery_ends)').all() as { name: string; pk: number }[]
+            if (actual.length !== 2 || actual[0].name !== 'thread' || actual[0].pk !== 1 || actual[1].name !== 'message' || actual[1].pk !== 2) throw new Error('Incomplete recovery end schema; preserve cache diagnostics.')
           }
           return
         }
@@ -104,7 +109,8 @@ export class Store {
           CREATE TABLE outbox (key TEXT PRIMARY KEY, spec TEXT NOT NULL, origin TEXT NOT NULL, target TEXT NOT NULL, category TEXT NOT NULL, content TEXT NOT NULL, dispatched INTEGER NOT NULL, state TEXT NOT NULL, feedback_until INTEGER NOT NULL);
           CREATE TABLE recovery_candidates (key TEXT PRIMARY KEY, spec TEXT NOT NULL, body TEXT NOT NULL);
           CREATE TABLE recovery_runs (spec TEXT NOT NULL, token TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(spec,token));
-          PRAGMA user_version=4;`)
+          CREATE TABLE recovery_ends (thread TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY(thread,message));
+          PRAGMA user_version=5;`)
         const time = this.now()
         this.db.query('INSERT INTO accounting VALUES (1,?,?)').run(time + WINDOW, time)
       })
